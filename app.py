@@ -3,7 +3,7 @@ import streamlit as st
 from datetime import datetime
 import json
 from urllib.request import Request, urlopen
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=5)
 def get_gold_spot():
     url = "https://xaus.com/api/v1/spot?compact=1"
     request = Request(
@@ -30,7 +30,7 @@ def get_gold_spot():
         state.get("age_seconds")
     )
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=5)
 def get_btc_price():
     # Kraken public ticker is used as an alternative to Binance.
     url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
@@ -54,7 +54,7 @@ st.set_page_config(
 
 st.title("🟡 Gold Trader Desk")
 st.caption("Professional XAUUSD Analysis Dashboard | Analysis Only")
-@st.fragment(run_every="10s")
+@st.fragment(run_every="5s")
 def live_market_panel():
     st.subheader("🌍 Live Market Reference")
 
@@ -68,6 +68,11 @@ def live_market_panel():
             st.write(f"Feed status: **{str(status).upper()}**")
             st.write(f"Price age: {age} seconds" if age is not None else "Price age: Unknown")
             st.caption(f"Source: XAUS | Updated: {updated}")
+            st.session_state.setdefault("gold_price_history", [])
+            st.session_state.gold_price_history.append(spot)
+            st.session_state.gold_price_history = st.session_state.gold_price_history[-60:]
+            if len(st.session_state.gold_price_history) > 1:
+                st.line_chart(st.session_state.gold_price_history, height=140)
         except Exception as e:
             st.error(f"Gold feed unavailable: {e}")
 
@@ -78,10 +83,15 @@ def live_market_panel():
             st.metric("BTC/USD Reference Price", f"${btc:,.2f}")
             st.write("Market status: **24/7 reference market**")
             st.caption(f"Source: Kraken public ticker | Checked: {btc_updated}")
+            st.session_state.setdefault("btc_price_history", [])
+            st.session_state.btc_price_history.append(btc)
+            st.session_state.btc_price_history = st.session_state.btc_price_history[-60:]
+            if len(st.session_state.btc_price_history) > 1:
+                st.line_chart(st.session_state.btc_price_history, height=140)
         except Exception as e:
             st.error(f"BTC feed unavailable: {e}")
 
-    st.caption("Auto-refresh attempt: every 10 seconds. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
+    st.caption("Auto-refresh attempt: every 5 seconds. Rolling charts show recent sampled prices. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
 
 live_market_panel()
 
