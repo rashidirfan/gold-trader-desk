@@ -844,7 +844,7 @@ with tabs[8]:
 with tabs[9]:
     st.header("Historical Backtesting")
     st.write("Choose a strategy to backtest.")
-    bt_strategy = st.selectbox("Backtest strategy", ["Video: 15m Sweep + 3m Entry", "Existing: Sweep + BOS + Retest"], index=0)
+    bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("Video:"):
         st.caption("Pure 5-minute strategy: swing low/high liquidity sweep, close beyond opposite swing (MSS), FVG formation and midpoint retest entry. Stop at swept swing; fixed 1:2 target. EMA bias filter is OFF; both BUY and SELL setups are allowed.")
     else:
