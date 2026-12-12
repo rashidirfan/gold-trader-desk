@@ -1,7 +1,8 @@
 
 import streamlit as st
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import plotly.graph_objects as go
 from urllib.request import Request, urlopen
 @st.cache_data(ttl=5)
 def get_gold_spot():
@@ -45,6 +46,31 @@ def get_btc_price():
     if not last_trade:
         raise ValueError("BTC/USD price not found in Kraken response")
     return float(last_trade[0]), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+@st.cache_data(ttl=15)
+def get_btc_ohlc(interval):
+    url = f"https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval={interval}"
+    request = Request(url, headers={"User-Agent": "GoldTraderDesk/1.0"})
+    with urlopen(request, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if data.get("error"):
+        raise ValueError("; ".join(data["error"]))
+    result = data.get("result", {})
+    pair_key = next((key for key in result if key != "last"), None)
+    if not pair_key:
+        raise ValueError("No BTC/USD candle data returned by Kraken")
+    rows = result[pair_key]
+    candles = []
+    for row in rows:
+        candles.append({
+            "time": datetime.fromtimestamp(float(row[0]), tz=timezone.utc),
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4])
+        })
+    return candles
 
 st.set_page_config(
     page_title="Gold Trader Desk",
@@ -94,6 +120,42 @@ def live_market_panel():
     st.caption("Auto-refresh attempt: every 1 second. Rolling charts show recent sampled prices. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
 
 live_market_panel()
+
+
+st.divider()
+st.subheader("₿ BTC/USD Candlestick Chart")
+st.caption("Kraken exchange candles — reference market data, not Exness pricing.")
+timeframe = st.selectbox(
+    "BTC chart timeframe",
+    options=[1, 5, 15, 60],
+    format_func=lambda value: {1: "1 minute", 5: "5 minutes", 15: "15 minutes", 60: "1 hour"}[value],
+    key="btc_candle_timeframe"
+)
+try:
+    candles = get_btc_ohlc(timeframe)
+    if candles:
+        fig = go.Figure(data=[go.Candlestick(
+            x=[item["time"] for item in candles],
+            open=[item["open"] for item in candles],
+            high=[item["high"] for item in candles],
+            low=[item["low"] for item in candles],
+            close=[item["close"] for item in candles],
+            name="BTC/USD"
+        )])
+        fig.update_layout(
+            height=520,
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark",
+            margin=dict(l=10, r=10, t=25, b=10),
+            yaxis_title="Price (USD)",
+            xaxis_title="Time (UTC)"
+        )
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True})
+        st.caption(f"Showing up to {len(candles)} candles. Data refreshes from Kraken every 15 seconds.")
+    else:
+        st.warning("No BTC candle data returned.")
+except Exception as e:
+    st.error(f"BTC candlestick feed unavailable: {e}")
 
 st.sidebar.title("Workspace")
 st.sidebar.write("Instrument: XAUUSD")
