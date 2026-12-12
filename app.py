@@ -278,26 +278,24 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         if sh is None or sl is None:
             continue
         side=None
-        if True:
-            swept_low=float(l[sl])
-            # Sweep swing low, then close above the last confirmed swing high (MSS).
-            if l[j]>=swept_low or cl[j]<=h[sh]:
-                continue
-            # Bullish FVG: current candle low is above high two candles earlier.
+        swept_low=float(l[sl])
+        swept_high=float(h[sh])
+        # Bullish: sweep confirmed swing low, close above swing high (MSS),
+        # and leave a bullish three-candle FVG.
+        bullish_sweep = (l[j] < swept_low and cl[j] > h[sh]
+                         and l[j] > h[j-2] and cl[j] > o[j])
+        # Bearish: sweep confirmed swing high, close below swing low (MSS),
+        # and leave a bearish three-candle FVG.
+        bearish_sweep = (h[j] > swept_high and cl[j] < l[sl]
+                         and h[j] < l[j-2] and cl[j] < o[j])
+        if bullish_sweep:
             fvg_bottom,fvg_top=float(h[j-2]),float(l[j])
-            if fvg_top<=fvg_bottom or cl[j]<=o[j]:
-                continue
             side,stop="LONG",swept_low
-        else:
-            swept_high=float(h[sh])
-            # Sweep swing high, then close below the last confirmed swing low (MSS).
-            if h[j]<=swept_high or cl[j]>=l[sl]:
-                continue
-            # Bearish FVG: current candle high is below low two candles earlier.
+        elif bearish_sweep:
             fvg_bottom,fvg_top=float(h[j]),float(l[j-2])
-            if fvg_top<=fvg_bottom or cl[j]>=o[j]:
-                continue
             side,stop="SHORT",swept_high
+        else:
+            continue
         # FVG midpoint limit entry on first subsequent retest.
         entry=(fvg_top+fvg_bottom)/2.0
         entry_idx=None
