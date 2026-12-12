@@ -223,6 +223,101 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
     return results, metrics
 
 
+
+def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
+                                           spread_usd=0.30, slippage_usd=0.10,
+                                           max_hold=32, start_time_utc=None):
+    """15m setup: sweep prior liquidity, rejection close, then break of rejection candle."""
+    import numpy as np
+    import pandas as pd
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(frame.columns):
+        raise ValueError("CSV must contain open, high, low and close columns.")
+    data = frame.copy()
+    for col in ["open", "high", "low", "close", "spread_close"]:
+        if col in data.columns:
+            data[col] = pd.to_numeric(data[col], errors="coerce")
+    data = data.dropna(subset=list(required))
+    time_col = next((x for x in ["timestamp", "time", "datetime", "date"] if x in data.columns), None)
+    if time_col is None:
+        raise ValueError("The 15-minute video strategy requires a timestamp/time column.")
+    raw_ts = pd.to_numeric(data[time_col], errors="coerce") if time_col == "timestamp" else None
+    if raw_ts is not None and raw_ts.notna().mean() > 0.95:
+        data["_time"] = pd.to_datetime(raw_ts, unit="ms", utc=True, errors="coerce")
+    else:
+        data["_time"] = pd.to_datetime(data[time_col], utc=True, errors="coerce")
+    data = data.dropna(subset=["_time"]).sort_values("_time").drop_duplicates("_time")
+    if start_time_utc:
+        cutoff = pd.to_datetime(start_time_utc, utc=True, errors="coerce")
+        if pd.isna(cutoff):
+            raise ValueError("Backtest start date/time is invalid.")
+        data = data.loc[data["_time"] >= cutoff]
+    if data.empty:
+        raise ValueError("No candles remain after the selected start date.")
+    data = data.set_index("_time")
+    agg = {"open":"first","high":"max","low":"min","close":"last"}
+    if "spread_close" in data.columns:
+        agg["spread_close"] = "last"
+    bars = data.resample("15min", label="left", closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    if len(bars) < lookback + 10:
+        raise ValueError("Not enough 15-minute candles after resampling.")
+    op, hi, lo, cl = (bars[x].to_numpy(float) for x in ["open","high","low","close"])
+    spr = bars["spread_close"].to_numpy(float) if "spread_close" in bars else np.full(len(bars), np.nan)
+    trades, i, n = [], lookback, len(bars)
+    slip = 2 * max(0.0, slippage_usd)
+    while i < n - 2:
+        ph, pl = float(np.max(hi[i-lookback:i])), float(np.min(lo[i-lookback:i]))
+        side = None
+        if hi[i] > ph and cl[i] < ph and cl[i] < op[i]:
+            side, stop, confirmed = "SHORT", hi[i], cl[i+1] < lo[i]
+        elif lo[i] < pl and cl[i] > pl and cl[i] > op[i]:
+            side, stop, confirmed = "LONG", lo[i], cl[i+1] > hi[i]
+        else:
+            i += 1
+            continue
+        if not confirmed:
+            i += 1
+            continue
+        ei = i + 2
+        entry = op[ei]
+        risk = stop-entry if side == "SHORT" else entry-stop
+        if risk <= 0:
+            i += 1
+            continue
+        target = entry-reward_risk*risk if side == "SHORT" else entry+reward_risk*risk
+        xi = min(ei+max_hold,n-1)
+        exit_price, reason = cl[xi], "TIME"
+        for j in range(ei,xi+1):
+            sh, th = (hi[j]>=stop,lo[j]<=target) if side=="SHORT" else (lo[j]<=stop,hi[j]>=target)
+            if sh:
+                xi,exit_price,reason=j,stop,"STOP"; break
+            if th:
+                xi,exit_price,reason=j,target,"TARGET"; break
+        gross = entry-exit_price if side=="SHORT" else exit_price-entry
+        es,xs=spr[ei],spr[xi]
+        if np.isfinite(es) and np.isfinite(xs):
+            cost=max(0.0,es)/2+max(0.0,xs)/2; source="CSV entry/exit spread"
+        else:
+            cost=max(0.0,spread_usd); source="Manual fallback"
+        net_r=(gross-cost-slip)/risk
+        trades.append({"Entry time (UTC)":str(bars.iloc[ei]["_time"]),"Side":side,
+            "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
+            "Entry spread":es,"Exit spread":xs,"Spread source":source,
+            "Round-trip cost":cost+slip,"Gross P/L per oz":gross,"Net R":net_r,
+            "Bars held":xi-ei,"Setup":"15m sweep + rejection + confirmation"})
+        i=xi+1
+    result=pd.DataFrame(trades)
+    if result.empty:
+        return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,"net_r":0.0,"max_drawdown_r":0.0}
+    wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
+    eq=result["Net R"].cumsum(); dd=eq-eq.cummax().clip(lower=0); gl=abs(float(losses.sum()))
+    metrics={"trades":int(len(result)),"win_rate":float((result["Net R"]>0).mean()*100),
+        "profit_factor":float(wins.sum()/gl) if gl else float("inf"),
+        "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
+        "max_drawdown_r":float(abs(dd.min())),"candles_15m":int(len(bars))}
+    return result,metrics
+
+
 def calculate_ema(values, period):
     if len(values) < period:
         return []
@@ -699,7 +794,12 @@ with tabs[8]:
 
 with tabs[9]:
     st.header("Historical Backtesting")
-    st.write("Strategy: Liquidity sweep → BOS → retest → next-candle-open entry.")
+    st.write("Choose a strategy to backtest.")
+    bt_strategy = st.selectbox("Backtest strategy", ["Video: 15m Liquidity Sweep + Rejection", "Existing: Sweep + BOS + Retest"], index=0)
+    if bt_strategy.startswith("Video:"):
+        st.caption("Video-derived visible sequence: 15-minute chart; sweep a prior high/low; rejection candle closes back inside; next candle confirms by breaking the rejection candle; enter at the following candle open. This is a testable interpretation of the visible chart sequence.")
+    else:
+        st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
     backtest_file = st.file_uploader("Upload XAUUSD historical candles (CSV)", type=["csv"], key="backtest_csv")
     bt1, bt2, bt3, bt4 = st.columns(4)
@@ -717,11 +817,12 @@ with tabs[9]:
         if st.button("Run Backtest", type="primary", key="run_xau_backtest"):
             try:
                 import pandas as pd
-                with st.spinner("Reading 1.3 million historical candles and running the strategy..."):
+                with st.spinner("Reading historical candles and running the selected strategy..."):
                     backtest_file.seek(0)
                     bt_frame = pd.read_csv(backtest_file, low_memory=False)
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
-                    bt_trades, bt_metrics = run_sweep_bos_retest_backtest(
+                    backtest_fn = run_video_liquidity_rejection_backtest if bt_strategy.startswith("Video:") else run_sweep_bos_retest_backtest
+                    bt_trades, bt_metrics = backtest_fn(
                         bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
                         spread_usd=float(bt_spread), slippage_usd=float(bt_slippage),
                         start_time_utc=bt_start_utc.strip() or None
@@ -730,7 +831,7 @@ with tabs[9]:
                     st.session_state["xau_bt_metrics"] = bt_metrics
                     st.session_state["xau_bt_filename"] = backtest_file.name
                     st.session_state["xau_bt_settings"] = {
-                        "lookback": int(bt_lookback), "rr": float(bt_rr),
+                        "strategy": bt_strategy, "lookback": int(bt_lookback), "rr": float(bt_rr),
                         "slippage": float(bt_slippage), "start_utc": bt_start_utc.strip() or "Full dataset"
                     }
             except Exception as e:
