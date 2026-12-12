@@ -77,8 +77,11 @@ def calculate_rsi(values, period=14):
     output = [None] * period
 
     def rsi_value(gain, loss):
-        if loss == 0:
-            return 100.0 if gain > 0 else 50.0
+        # Guard against zero and extremely small floating-point losses.
+        if loss <= 1e-12:
+            return 100.0 if gain > 1e-12 else 50.0
+        if gain <= 1e-12:
+            return 0.0
         return 100 - (100 / (1 + gain / loss))
 
     output.append(rsi_value(avg_gain, avg_loss))
@@ -266,8 +269,11 @@ try:
             rsi_values = [None] * rsi_period
 
             def calculate_rsi(gain, loss):
-                if loss == 0:
-                    return 100.0 if gain > 0 else 50.0
+                # Guard against zero and extremely small floating-point losses.
+                if loss <= 1e-12:
+                    return 100.0 if gain > 1e-12 else 50.0
+                if gain <= 1e-12:
+                    return 0.0
                 relative_strength = gain / loss
                 return 100 - (100 / (1 + relative_strength))
 
