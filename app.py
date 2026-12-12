@@ -259,6 +259,16 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if "spread_close" in data.columns:
         agg["spread_close"] = "last"
     bars = data.resample("15min", label="left", closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    # Directional higher-timeframe bias: use only the last fully completed 1H candle.
+    hourly = data.resample("1h", label="left", closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    hourly["ema233"] = hourly["close"].ewm(span=233, adjust=False, min_periods=233).mean()
+    hourly["bias"] = np.where(hourly["close"] > hourly["ema233"], "BULLISH",
+                       np.where(hourly["close"] < hourly["ema233"], "BEARISH", "NEUTRAL"))
+    hourly["available_at"] = hourly["_time"] + pd.Timedelta(hours=1)
+    bars = pd.merge_asof(bars.sort_values("_time"),
+                         hourly[["available_at","bias","ema233","close"]].dropna(subset=["ema233"]).sort_values("available_at"),
+                         left_on="_time", right_on="available_at", direction="backward")
+    bars["bias"] = bars["bias"].fillna("NEUTRAL")
     if len(bars) < lookback + 10:
         raise ValueError("Not enough 15-minute candles after resampling.")
     op, hi, lo, cl = (bars[x].to_numpy(float) for x in ["open","high","low","close"])
@@ -268,9 +278,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     while i < n - 2:
         ph, pl = float(np.max(hi[i-lookback:i])), float(np.min(lo[i-lookback:i]))
         side = None
-        if hi[i] > ph and cl[i] < ph and cl[i] < op[i]:
+        bias = bars.iloc[i]["bias"]
+        if bias == "BEARISH" and hi[i] > ph and cl[i] < ph and cl[i] < op[i]:
             side, stop, confirmed = "SHORT", hi[i], cl[i+1] < lo[i]
-        elif lo[i] < pl and cl[i] > pl and cl[i] > op[i]:
+        elif bias == "BULLISH" and lo[i] < pl and cl[i] > pl and cl[i] > op[i]:
             side, stop, confirmed = "LONG", lo[i], cl[i+1] > hi[i]
         else:
             i += 1
@@ -304,7 +315,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
             "Entry spread":es,"Exit spread":xs,"Spread source":source,
             "Round-trip cost":cost+slip,"Gross P/L per oz":gross,"Net R":net_r,
-            "Bars held":xi-ei,"Setup":"15m sweep + rejection + confirmation"})
+            "Bars held":xi-ei,"Setup":"15m sweep + rejection + confirmation","1H bias":str(bars.iloc[i]["bias"])})
         i=xi+1
     result=pd.DataFrame(trades)
     if result.empty:
@@ -314,7 +325,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     metrics={"trades":int(len(result)),"win_rate":float((result["Net R"]>0).mean()*100),
         "profit_factor":float(wins.sum()/gl) if gl else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
-        "max_drawdown_r":float(abs(dd.min())),"candles_15m":int(len(bars))}
+        "max_drawdown_r":float(abs(dd.min())),"candles_15m":int(len(bars)),"bias_filter":"1H EMA233; only trade with completed-hour trend"}
     return result,metrics
 
 
@@ -797,7 +808,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["Video: 15m Liquidity Sweep + Rejection", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("Video:"):
-        st.caption("Video-derived visible sequence: 15-minute chart; sweep a prior high/low; rejection candle closes back inside; next candle confirms by breaking the rejection candle; enter at the following candle open. This is a testable interpretation of the visible chart sequence.")
+        st.caption("Video-derived 15-minute setup with a strict 1H EMA233 directional bias: only LONG above the completed 1H EMA233 and only SHORT below it. Counter-bias trades are blocked; neutral/unavailable bias produces no trade. Uses only completed hourly candles to avoid look-ahead.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
