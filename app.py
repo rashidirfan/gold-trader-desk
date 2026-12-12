@@ -309,14 +309,16 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
                 setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
                 break
-            # If the sweep extreme is decisively broken before MSS, invalidate it.
-            if long_sweep and l[q] < swept_low:
-                long_sweep=False
-            if short_sweep and h[q] > swept_high:
-                short_sweep=False
-            if not long_sweep and not short_sweep:
-                diagnostics["invalidated_before_mss"]+=1
-                break
+            # The sweep candle itself is allowed to pierce the level.
+            # Only a later candle making a fresh extreme invalidates the setup.
+            if q>j:
+                if long_sweep and l[q] < swept_low:
+                    long_sweep=False
+                if short_sweep and h[q] > swept_high:
+                    short_sweep=False
+                if not long_sweep and not short_sweep:
+                    diagnostics["invalidated_before_mss"]+=1
+                    break
         if setup is None:
             continue
         diagnostics["mss_fvg_setups"]+=1
