@@ -31,6 +31,28 @@ def get_gold_spot():
         state.get("age_seconds")
     )
 
+
+@st.cache_data(ttl=30)
+def get_gold_ohlc(interval, chart_range):
+    url = f"https://xaus.com/api/v1/chart?symbol=xau&range={chart_range}&interval={interval}"
+    request = Request(url, headers={"User-Agent": "GoldTraderDesk/1.0"})
+    with urlopen(request, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    points = data.get("points", [])
+    candles = []
+    for point in points:
+        candles.append({
+            "time": datetime.fromtimestamp(float(point["t"]), tz=timezone.utc),
+            "open": float(point["o"]),
+            "high": float(point["h"]),
+            "low": float(point["l"]),
+            "close": float(point["c"])
+        })
+
+    state = data.get("data_state", {})
+    return candles, data.get("interval", interval), state.get("status", "unknown"), state.get("as_of", "Unknown")
+
 @st.cache_data(ttl=5)
 def get_btc_price():
     # Kraken public ticker is used as an alternative to Binance.
@@ -121,6 +143,51 @@ def live_market_panel():
 
 live_market_panel()
 
+
+
+st.divider()
+st.subheader("🟡 XAU/USD Gold Candlestick Chart")
+st.caption("XAUS public spot-market candles — indicative reference data, not exact Exness MT5 Bid/Ask.")
+gold_tf = st.selectbox(
+    "Gold chart timeframe",
+    options=["5m", "15m", "30m", "1h", "1d"],
+    format_func=lambda value: {
+        "5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes",
+        "1h": "1 hour", "1d": "1 day"
+    }[value],
+    key="gold_candle_timeframe"
+)
+gold_ranges = {"5m": "5d", "15m": "5d", "30m": "1mo", "1h": "3mo", "1d": "2y"}
+try:
+    gold_candles, returned_interval, gold_status, gold_updated = get_gold_ohlc(
+        gold_tf, gold_ranges[gold_tf]
+    )
+    if gold_candles:
+        gold_fig = go.Figure(data=[go.Candlestick(
+            x=[item["time"] for item in gold_candles],
+            open=[item["open"] for item in gold_candles],
+            high=[item["high"] for item in gold_candles],
+            low=[item["low"] for item in gold_candles],
+            close=[item["close"] for item in gold_candles],
+            name="XAU/USD"
+        )])
+        gold_fig.update_layout(
+            height=520,
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark",
+            margin=dict(l=10, r=10, t=25, b=10),
+            yaxis_title="Price (USD per troy oz)",
+            xaxis_title="Time (UTC)"
+        )
+        st.plotly_chart(gold_fig, use_container_width=True, config={"displayModeBar": True})
+        st.caption(
+            f"Showing {len(gold_candles)} candles | Feed: {str(gold_status).upper()} | "
+            f"Last source update: {gold_updated} | Refresh cache: 30 seconds."
+        )
+    else:
+        st.warning("XAUS did not return Gold candles for this timeframe.")
+except Exception as e:
+    st.error(f"Gold candlestick feed unavailable: {e}")
 
 st.divider()
 st.subheader("₿ BTC/USD Candlestick Chart")
