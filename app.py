@@ -227,7 +227,7 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
 def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
                                            max_hold=160, start_time_utc=None):
-    """Pure 3m swing-liquidity sweep, MSS and FVG retest; completed 4H EMA233 bias."""
+    """Pure 3m swing-liquidity sweep, MSS and FVG retest; no EMA bias filter."""
     import numpy as np
     import pandas as pd
     required={"open","high","low","close"}
@@ -254,15 +254,6 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if "spread_close" in data.columns:
         agg["spread_close"]="last"
     bars3=data.resample("3min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
-    htf=data.resample("4h",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
-    htf["ema233"]=htf["close"].ewm(span=233,adjust=False,min_periods=233).mean()
-    htf["bias"]=np.where(htf["close"]>htf["ema233"],"BULLISH",
-                 np.where(htf["close"]<htf["ema233"],"BEARISH","NEUTRAL"))
-    htf["available_at"]=htf["_time"]+pd.Timedelta(hours=4)
-    bars3=pd.merge_asof(bars3.sort_values("_time"),
-        htf[["available_at","bias"]].dropna(subset=["bias"]).sort_values("available_at"),
-        left_on="_time",right_on="available_at",direction="backward")
-    bars3["bias"]=bars3["bias"].fillna("NEUTRAL")
     if start_time_utc:
         cutoff=pd.to_datetime(start_time_utc,utc=True,errors="coerce")
         if pd.isna(cutoff):
@@ -278,7 +269,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     for j in range(5,len(bars3)-3):
         if last_exit_time is not None and times.iloc[j]<=last_exit_time:
             continue
-        bias=str(bars3.iloc[j]["bias"])
+        bias="UNFILTERED"
         # Last confirmed 3m swing points (two candles to either side).
         sh=next((k for k in range(j-3,max(1,j-50),-1)
             if k+2<j and h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]),None)
@@ -287,7 +278,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         if sh is None or sl is None:
             continue
         side=None
-        if bias=="BULLISH":
+        if True:
             swept_low=float(l[sl])
             # Sweep swing low, then close above the last confirmed swing high (MSS).
             if l[j]>=swept_low or cl[j]<=h[sh]:
@@ -297,7 +288,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             if fvg_top<=fvg_bottom or cl[j]<=o[j]:
                 continue
             side,stop="LONG",swept_low
-        elif bias=="BEARISH":
+        else:
             swept_high=float(h[sh])
             # Sweep swing high, then close below the last confirmed swing low (MSS).
             if h[j]<=swept_high or cl[j]>=l[sl]:
@@ -307,8 +298,6 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             if fvg_top<=fvg_bottom or cl[j]>=o[j]:
                 continue
             side,stop="SHORT",swept_high
-        else:
-            continue
         # FVG midpoint limit entry on first subsequent retest.
         entry=(fvg_top+fvg_bottom)/2.0
         entry_idx=None
@@ -352,13 +341,13 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
             "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
             "Net R":net_r,"Bars held (3m)":xi-entry_idx,
-            "Setup":"3m swing sweep + MSS + FVG retest","4H bias":bias})
+            "Setup":"3m swing sweep + MSS + FVG retest","EMA filter":"OFF"})
         last_exit_time=times.iloc[xi]
     result=pd.DataFrame(trades)
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
             "net_r":0.0,"max_drawdown_r":0.0,"candles_3m":int(len(bars3)),
-            "bias_filter":"4H EMA233; completed candles only","target_risk_reward":"1:2"}
+            "bias_filter":"OFF","target_risk_reward":"1:2"}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
     drawdown=equity-equity.cummax().clip(lower=0)
@@ -367,7 +356,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
         "max_drawdown_r":float(abs(drawdown.min())),"candles_3m":int(len(bars3)),
-        "bias_filter":"4H EMA233; completed candles only","target_risk_reward":"1:2"}
+        "bias_filter":"OFF","target_risk_reward":"1:2"}
     return result,metrics
 
 
@@ -850,7 +839,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["Video: 15m Sweep + 3m Entry", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("Video:"):
-        st.caption("Pure 3-minute strategy: swing low/high liquidity sweep, close beyond opposite swing (MSS), FVG formation and midpoint retest entry. Stop at swept swing; fixed 1:2 target. 4H EMA233 completed-candle bias blocks counter-trend trades. No 15-minute setup filter.")
+        st.caption("Pure 3-minute strategy: swing low/high liquidity sweep, close beyond opposite swing (MSS), FVG formation and midpoint retest entry. Stop at swept swing; fixed 1:2 target. EMA bias filter is OFF; both BUY and SELL setups are allowed.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
