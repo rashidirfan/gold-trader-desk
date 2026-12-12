@@ -407,7 +407,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
         "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
-        "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
+        "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","breakeven_trigger":"1R","diagnostics":diagnostics}
     return result,metrics
 
 
