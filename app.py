@@ -59,95 +59,114 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
                                   retest_bars=5, reward_risk=2.0,
                                   spread_usd=0.30, slippage_usd=0.10,
                                   max_hold=120):
-    """Conservative OHLC backtest; stop is assumed first if stop and target touch in one bar."""
+    """Vectorized rolling-level preparation with conservative OHLC trade simulation."""
+    import numpy as np
     import pandas as pd
 
     required = {"open", "high", "low", "close"}
     if not required.issubset(set(frame.columns)):
         raise ValueError("CSV must contain open, high, low and close columns.")
     data = frame.copy()
-    for column in required:
-        data[column] = pd.to_numeric(data[column], errors="coerce")
-    data = data.dropna(subset=list(required)).reset_index(drop=True)
+    for column in ["open", "high", "low", "close", "spread_close"]:
+        if column in data.columns:
+            data[column] = pd.to_numeric(data[column], errors="coerce")
+    data = data.dropna(subset=list(required))
+    if "timestamp" in data.columns:
+        ts = pd.to_numeric(data["timestamp"], errors="coerce")
+        if ts.notna().mean() > 0.95:
+            data["_sort_time"] = ts
+            data["_display_time"] = pd.to_datetime(ts, unit="ms", utc=True, errors="coerce").astype(str)
+        else:
+            parsed = pd.to_datetime(data["timestamp"], utc=True, errors="coerce")
+            data["_sort_time"] = parsed
+            data["_display_time"] = parsed.astype(str)
+        data = data.dropna(subset=["_sort_time"]).sort_values("_sort_time")
+    elif "time" in data.columns or "datetime" in data.columns or "date" in data.columns:
+        time_col = next(col for col in ["time", "datetime", "date"] if col in data.columns)
+        parsed = pd.to_datetime(data[time_col], utc=True, errors="coerce")
+        data["_sort_time"] = parsed
+        data["_display_time"] = parsed.astype(str)
+        data = data.dropna(subset=["_sort_time"]).sort_values("_sort_time")
+    data = data.drop_duplicates(subset=["_sort_time"] if "_sort_time" in data.columns else None)
+    data = data.reset_index(drop=True)
+
     if len(data) < max(lookback, structure_lookback) + 20:
         raise ValueError("Not enough valid candles for this strategy.")
     if (data["high"] < data["low"]).any():
         raise ValueError("CSV contains candles where high is below low.")
+    if ((data["high"] < data[["open", "close"]].max(axis=1)) |
+        (data["low"] > data[["open", "close"]].min(axis=1))).any():
+        raise ValueError("CSV has inconsistent OHLC values: high/low do not contain open and close.")
 
+    op = data["open"].to_numpy(dtype=float)
+    hi = data["high"].to_numpy(dtype=float)
+    lo = data["low"].to_numpy(dtype=float)
+    cl = data["close"].to_numpy(dtype=float)
+    n = len(data)
+    prior_low = pd.Series(lo).rolling(lookback, min_periods=lookback).min().shift(1).to_numpy()
+    prior_high = pd.Series(hi).rolling(lookback, min_periods=lookback).max().shift(1).to_numpy()
+    structure_high = pd.Series(hi).rolling(structure_lookback, min_periods=structure_lookback).max().shift(1).to_numpy()
+    structure_low = pd.Series(lo).rolling(structure_lookback, min_periods=structure_lookback).min().shift(1).to_numpy()
+    spread_arr = data["spread_close"].to_numpy(dtype=float) if "spread_close" in data.columns else np.full(n, np.nan)
     has_spread_data = "spread_close" in data.columns
-    if has_spread_data:
-        data["spread_close"] = pd.to_numeric(data["spread_close"], errors="coerce")
+    manual_cost = max(0.0, spread_usd)
+    slippage_cost = 2 * max(0.0, slippage_usd)
+
     trades = []
     i = lookback
-    manual_round_trip_cost = max(0.0, spread_usd) + 2 * max(0.0, slippage_usd)
-    while i < len(data) - 3:
-        prior = data.iloc[i-lookback:i]
-        candle = data.iloc[i]
-        swing_low = float(prior["low"].min())
-        swing_high = float(prior["high"].max())
+    while i < n - 3:
         side = None
-        level = None
         stop_anchor = None
-
-        if float(candle["low"]) < swing_low and float(candle["close"]) > swing_low:
-            side, level, stop_anchor = "LONG", swing_low, float(candle["low"])
-        elif float(candle["high"]) > swing_high and float(candle["close"]) < swing_high:
-            side, level, stop_anchor = "SHORT", swing_high, float(candle["high"])
+        if np.isfinite(prior_low[i]) and lo[i] < prior_low[i] and cl[i] > prior_low[i]:
+            side, stop_anchor = "LONG", lo[i]
+        elif np.isfinite(prior_high[i]) and hi[i] > prior_high[i] and cl[i] < prior_high[i]:
+            side, stop_anchor = "SHORT", hi[i]
         if side is None:
             i += 1
             continue
 
         bos_index = None
         bos_level = None
-        bos_end = min(i + 11, len(data) - 1)
-        for j in range(i + 1, bos_end):
-            structure = data.iloc[max(0, j-structure_lookback):j]
-            if len(structure) < structure_lookback:
-                continue
-            if side == "LONG" and float(data.iloc[j]["close"]) > float(structure["high"].max()):
-                bos_index, bos_level = j, float(structure["high"].max())
+        for j in range(i + 1, min(i + 11, n)):
+            if side == "LONG" and np.isfinite(structure_high[j]) and cl[j] > structure_high[j]:
+                bos_index, bos_level = j, structure_high[j]
                 break
-            if side == "SHORT" and float(data.iloc[j]["close"]) < float(structure["low"].min()):
-                bos_index, bos_level = j, float(structure["low"].min())
+            if side == "SHORT" and np.isfinite(structure_low[j]) and cl[j] < structure_low[j]:
+                bos_index, bos_level = j, structure_low[j]
                 break
         if bos_index is None:
             i += 1
             continue
 
         retest_index = None
-        retest_end = min(bos_index + retest_bars + 1, len(data) - 1)
-        tolerance = max(0.05, abs(bos_level) * 0.00005)
-        for j in range(bos_index + 1, retest_end):
-            bar = data.iloc[j]
-            if side == "LONG" and float(bar["low"]) <= bos_level + tolerance and float(bar["close"]) >= bos_level:
+        tolerance = max(0.05, abs(float(bos_level)) * 0.00005)
+        for j in range(bos_index + 1, min(bos_index + retest_bars + 1, n - 1)):
+            if side == "LONG" and lo[j] <= bos_level + tolerance and cl[j] >= bos_level:
                 retest_index = j
                 break
-            if side == "SHORT" and float(bar["high"]) >= bos_level - tolerance and float(bar["close"]) <= bos_level:
+            if side == "SHORT" and hi[j] >= bos_level - tolerance and cl[j] <= bos_level:
                 retest_index = j
                 break
-        if retest_index is None or retest_index + 1 >= len(data):
+        if retest_index is None:
             i += 1
             continue
 
         entry_index = retest_index + 1
-        entry = float(data.iloc[entry_index]["open"])
-        stop = stop_anchor
+        entry = op[entry_index]
+        stop = float(stop_anchor)
         risk_distance = (entry - stop) if side == "LONG" else (stop - entry)
         if risk_distance <= 0:
             i = entry_index + 1
             continue
         target = entry + reward_risk * risk_distance if side == "LONG" else entry - reward_risk * risk_distance
-        exit_index = min(entry_index + max_hold, len(data) - 1)
-        exit_price = float(data.iloc[exit_index]["close"])
+        exit_index = min(entry_index + max_hold, n - 1)
+        exit_price = cl[exit_index]
         exit_reason = "TIME"
         for j in range(entry_index, exit_index + 1):
-            bar = data.iloc[j]
             if side == "LONG":
-                stop_hit = float(bar["low"]) <= stop
-                target_hit = float(bar["high"]) >= target
+                stop_hit, target_hit = lo[j] <= stop, hi[j] >= target
             else:
-                stop_hit = float(bar["high"]) >= stop
-                target_hit = float(bar["low"]) <= target
+                stop_hit, target_hit = hi[j] >= stop, lo[j] <= target
             if stop_hit:
                 exit_index, exit_price, exit_reason = j, stop, "STOP"
                 break
@@ -156,25 +175,23 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
                 break
 
         gross = (exit_price - entry) if side == "LONG" else (entry - exit_price)
-        entry_spread = data.iloc[entry_index]["spread_close"] if has_spread_data else float("nan")
-        exit_spread = data.iloc[exit_index]["spread_close"] if has_spread_data else float("nan")
-        if has_spread_data and pd.notna(entry_spread) and pd.notna(exit_spread):
-            # Mid-price candles: half-spread on entry plus half-spread on exit.
-            round_trip_cost = max(0.0, float(entry_spread)) / 2 + max(0.0, float(exit_spread)) / 2
+        entry_spread, exit_spread = spread_arr[entry_index], spread_arr[exit_index]
+        if has_spread_data and np.isfinite(entry_spread) and np.isfinite(exit_spread):
+            # Mid-price series: half-spread at entry plus half-spread at exit.
+            spread_cost = max(0.0, float(entry_spread)) / 2 + max(0.0, float(exit_spread)) / 2
             spread_source = "CSV entry/exit spread"
         else:
-            round_trip_cost = manual_round_trip_cost
+            spread_cost = manual_cost
             spread_source = "Manual fallback"
-        round_trip_cost += 2 * max(0.0, slippage_usd)
+        round_trip_cost = spread_cost + slippage_cost
         net_r = (gross - round_trip_cost) / risk_distance
-        stamp_col = next((col for col in ["time", "timestamp", "datetime", "date"] if col in data.columns), None)
-        trade_time = str(data.iloc[entry_index][stamp_col]) if stamp_col else str(entry_index)
+        trade_time = str(data.iloc[entry_index]["_display_time"]) if "_display_time" in data.columns else str(entry_index)
         trades.append({
-            "Entry time": trade_time, "Side": side, "Entry": entry, "Stop": stop,
+            "Entry time (UTC)": trade_time, "Side": side, "Entry": entry, "Stop": stop,
             "Target": target, "Exit": exit_price, "Exit reason": exit_reason,
             "Entry spread": entry_spread, "Exit spread": exit_spread,
             "Spread source": spread_source, "Round-trip cost": round_trip_cost,
-            "Net R": net_r, "Bars held": exit_index - entry_index
+            "Gross P/L per oz": gross, "Net R": net_r, "Bars held": exit_index - entry_index
         })
         i = exit_index + 1
 
@@ -715,6 +732,7 @@ with tabs[9]:
             if bt_metrics["trades"] == 0:
                 st.warning("No qualifying trades found with these rules and this dataset.")
             else:
+                st.metric("Valid candles processed", len(bt_frame))
                 m1, m2, m3, m4, m5 = st.columns(5)
                 m1.metric("Trades", bt_metrics["trades"])
                 m2.metric("Win rate", f'{bt_metrics["win_rate"]:.1f}%')
