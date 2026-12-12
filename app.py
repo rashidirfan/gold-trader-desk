@@ -224,7 +224,7 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
 
 
 
-def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
+def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
                                            max_hold=160, start_time_utc=None):
     """5m sweep/MSS/FVG retest with a closed-candle 30m EMA233 directional filter."""
@@ -304,21 +304,19 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
             if q>j+12:
                 break
             if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
-                setup=("LONG",swept_low-2.0,float(h[q-2]),float(l[q]),q)
+                setup=("LONG",swept_low,float(h[q-2]),float(l[q]),q)
                 break
             if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
-                setup=("SHORT",swept_high+2.0,float(h[q]),float(l[q-2]),q)
+                setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
                 break
-            # The sweep candle itself is allowed to pierce the level.
-            # Only a later candle making a fresh extreme invalidates the setup.
-            if q>j:
-                if long_sweep and l[q] < swept_low:
-                    long_sweep=False
-                if short_sweep and h[q] > swept_high:
-                    short_sweep=False
-                if not long_sweep and not short_sweep:
-                    diagnostics["invalidated_before_mss"]+=1
-                    break
+            # If the sweep extreme is decisively broken before MSS, invalidate it.
+            if long_sweep and l[q] < swept_low:
+                long_sweep=False
+            if short_sweep and h[q] > swept_high:
+                short_sweep=False
+            if not long_sweep and not short_sweep:
+                diagnostics["invalidated_before_mss"]+=1
+                break
         if setup is None:
             continue
         diagnostics["mss_fvg_setups"]+=1
@@ -357,7 +355,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
         risk=entry-stop if side=="LONG" else stop-entry
         if risk<=0:
             continue
-        target=entry+float(reward_risk)*risk if side=="LONG" else entry-float(reward_risk)*risk
+        target=entry+2.0*risk if side=="LONG" else entry-2.0*risk
         xi=min(entry_idx+max_hold,len(bars3)-1)
         exit_price,reason=float(cl[xi]),"TIME"
         for q in range(entry_idx,xi+1):
@@ -390,7 +388,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
             "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
-            "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","diagnostics":diagnostics}
+            "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
     drawdown=equity-equity.cummax().clip(lower=0)
@@ -399,7 +397,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
         "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
-        "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","diagnostics":diagnostics}
+        "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
     return result,metrics
 
 
@@ -882,7 +880,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. Initial SL is $2 beyond the swept swing high/low and stays fixed; final target uses the selected R multiple.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. SL at swept swing; target 1:2.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
@@ -891,7 +889,7 @@ with tabs[9]:
     with bt1:
         bt_lookback = st.number_input("Sweep lookback", min_value=3, max_value=100, value=10, step=1)
     with bt2:
-        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=3.0, step=0.5)
+        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
     with bt3:
         bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
