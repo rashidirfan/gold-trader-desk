@@ -58,7 +58,7 @@ def get_gold_ohlc(interval, chart_range):
 def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
                                   retest_bars=5, reward_risk=2.0,
                                   spread_usd=0.30, slippage_usd=0.10,
-                                  max_hold=120):
+                                  max_hold=120, start_time_utc=None):
     """Vectorized rolling-level preparation with conservative OHLC trade simulation."""
     import numpy as np
     import pandas as pd
@@ -87,6 +87,14 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
         data["_sort_time"] = parsed
         data["_display_time"] = parsed.astype(str)
         data = data.dropna(subset=["_sort_time"]).sort_values("_sort_time")
+    if start_time_utc:
+        if "_display_time" not in data.columns:
+            raise ValueError("A timestamp/time column is required to apply the selected UTC start date.")
+        cutoff = pd.to_datetime(start_time_utc, utc=True, errors="coerce")
+        if pd.isna(cutoff):
+            raise ValueError("Start date/time is invalid. Use ISO format, e.g. 2026-02-23 23:33:00+00:00.")
+        candle_times = pd.to_datetime(data["_display_time"], utc=True, errors="coerce")
+        data = data.loc[candle_times >= cutoff].copy()
     data = data.drop_duplicates(subset=["_sort_time"] if "_sort_time" in data.columns else None)
     data = data.reset_index(drop=True)
 
@@ -703,6 +711,7 @@ with tabs[9]:
         bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
         bt_slippage = st.number_input("Slippage per side (USD/oz)", min_value=0.0, value=0.10, step=0.05)
+    bt_start_utc = st.text_input("Backtest start (UTC)", value="2026-02-23 23:33:00+00:00", help="Only candles at or after this UTC timestamp will be tested. Leave blank to use the full file.")
     if backtest_file is not None:
         st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
         if st.button("Run Backtest", type="primary", key="run_xau_backtest"):
@@ -714,14 +723,15 @@ with tabs[9]:
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
                     bt_trades, bt_metrics = run_sweep_bos_retest_backtest(
                         bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
-                        spread_usd=float(bt_spread), slippage_usd=float(bt_slippage)
+                        spread_usd=float(bt_spread), slippage_usd=float(bt_slippage),
+                        start_time_utc=bt_start_utc.strip() or None
                     )
                     st.session_state["xau_bt_trades"] = bt_trades
                     st.session_state["xau_bt_metrics"] = bt_metrics
                     st.session_state["xau_bt_filename"] = backtest_file.name
                     st.session_state["xau_bt_settings"] = {
                         "lookback": int(bt_lookback), "rr": float(bt_rr),
-                        "slippage": float(bt_slippage)
+                        "slippage": float(bt_slippage), "start_utc": bt_start_utc.strip() or "Full dataset"
                     }
             except Exception as e:
                 st.error(f"Backtest could not run: {e}")
