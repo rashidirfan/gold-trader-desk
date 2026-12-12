@@ -227,7 +227,7 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
 def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
                                            max_hold=160, start_time_utc=None):
-    """15m liquidity sweep/rejection setup, 3m trigger/entry, filtered by completed 4H EMA233."""
+    """15m liquidity sweep context; 3m swing sweep + MSS + FVG retest; completed 4H EMA233 bias."""
     import numpy as np
     import pandas as pd
     required = {"open", "high", "low", "close"}
@@ -261,7 +261,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                     np.where(htf["close"] < htf["ema233"], "BEARISH", "NEUTRAL"))
     htf["available_at"] = htf["_time"] + pd.Timedelta(hours=4)
     bars15 = pd.merge_asof(bars15.sort_values("_time"),
-        htf[["available_at","bias","ema233","close"]].dropna(subset=["ema233"]).sort_values("available_at"),
+        htf[["available_at","bias"]].dropna(subset=["bias"]).sort_values("available_at"),
         left_on="_time", right_on="available_at", direction="backward")
     bars15["bias"] = bars15["bias"].fillna("NEUTRAL")
     if start_time_utc:
@@ -270,89 +270,133 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             raise ValueError("Backtest start date/time is invalid.")
         bars15 = bars15.loc[bars15["_time"] >= cutoff].reset_index(drop=True)
         bars3 = bars3.loc[bars3["_time"] >= cutoff].reset_index(drop=True)
-    if len(bars15) < lookback + 2 or len(bars3) < 10:
-        raise ValueError("Not enough candles to build 15m setups and 3m entries.")
+    if len(bars15) < lookback + 2 or len(bars3) < 20:
+        raise ValueError("Not enough candles to build 15m context and 3m entries.")
+
     h15, l15, c15, o15 = (bars15[x].to_numpy(float) for x in ["high","low","close","open"])
     h3, l3, c3, o3 = (bars3[x].to_numpy(float) for x in ["high","low","close","open"])
     spr3 = bars3["spread_close"].to_numpy(float) if "spread_close" in bars3 else np.full(len(bars3), np.nan)
     t3 = pd.to_datetime(bars3["_time"], utc=True).astype("int64").to_numpy()
-    trades, last_exit_time, slip, n15 = [], None, 2 * max(0.0, slippage_usd), len(bars15)
-    for i in range(lookback, n15):
-        ph, pl = float(np.max(h15[i-lookback:i])), float(np.min(l15[i-lookback:i]))
+    times3 = pd.to_datetime(bars3["_time"], utc=True)
+    trades, last_exit_time = [], None
+    # A 15m sweep/rejection provides directional context. Entry is then built entirely on 3m.
+    for i in range(lookback, len(bars15)):
+        prior_high = float(np.max(h15[i-lookback:i]))
+        prior_low = float(np.min(l15[i-lookback:i]))
         bias = str(bars15.iloc[i]["bias"])
-        side, stop = None, None
-        if bias == "BEARISH" and h15[i] > ph and c15[i] < ph and c15[i] < o15[i]:
-            side, stop = "SHORT", h15[i]
-        elif bias == "BULLISH" and l15[i] < pl and c15[i] > pl and c15[i] > o15[i]:
-            side, stop = "LONG", l15[i]
-        if side is None:
+        context_side = None
+        if bias == "BEARISH" and h15[i] > prior_high and c15[i] < prior_high and c15[i] < o15[i]:
+            context_side = "SHORT"
+        elif bias == "BULLISH" and l15[i] < prior_low and c15[i] > prior_low and c15[i] > o15[i]:
+            context_side = "LONG"
+        if context_side is None:
             continue
-        setup_ready = bars15.iloc[i]["_time"] + pd.Timedelta(minutes=15)
-        setup_ns = setup_ready.value
-        # 3m trigger: close breaks the 15m rejection candle extreme; enter next 3m open.
-        j0 = int(np.searchsorted(t3, setup_ns, side="left"))
-        if j0 >= len(bars3)-2:
+        context_end = bars15.iloc[i]["_time"] + pd.Timedelta(minutes=15)
+        j0 = int(np.searchsorted(t3, context_end.value, side="left"))
+        if j0 >= len(bars3)-10:
             continue
-        trigger = None
-        for j in range(j0, len(bars3)-1):
-            if side == "LONG" and c3[j] > h15[i]:
-                trigger = j
-                break
-            if side == "SHORT" and c3[j] < l15[i]:
-                trigger = j
-                break
-        if trigger is None:
-            continue
-        ei = trigger + 1
-        if last_exit_time is not None and bars3.iloc[ei]["_time"] <= last_exit_time:
-            continue
-        entry = o3[ei]
-        risk = stop-entry if side == "SHORT" else entry-stop
-        if risk <= 0:
-            continue
-        target = entry-reward_risk*risk if side == "SHORT" else entry+reward_risk*risk
-        xi = min(ei+max_hold, len(bars3)-1)
-        exit_price, reason = c3[xi], "TIME"
-        for k in range(ei, xi+1):
-            stop_hit, target_hit = (h3[k]>=stop, l3[k]<=target) if side=="SHORT" else (l3[k]<=stop, h3[k]>=target)
-            if stop_hit:
-                xi, exit_price, reason = k, stop, "STOP"
-                break
-            if target_hit:
-                xi, exit_price, reason = k, target, "TARGET"
-                break
-        gross = entry-exit_price if side=="SHORT" else exit_price-entry
-        es, xs = spr3[ei], spr3[xi]
-        if np.isfinite(es) and np.isfinite(xs):
-            cost=max(0.0,es)/2+max(0.0,xs)/2
-            source="CSV 3m entry/exit spread"
-        else:
-            cost=max(0.0,spread_usd)
-            source="Manual fallback"
-        net_r=(gross-cost-slip)/risk
-        trades.append({"Entry time (UTC)":str(bars3.iloc[ei]["_time"]),"Side":side,
-            "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
-            "Entry spread":es,"Exit spread":xs,"Spread source":source,
-            "Round-trip cost":cost+slip,"Gross P/L per oz":gross,"Net R":net_r,
-            "Bars held (3m)":xi-ei,"Setup":"15m sweep/rejection + 3m break/entry",
-            "4H bias":bias})
-        last_exit_time=bars3.iloc[xi]["_time"]
-    result=pd.DataFrame(trades)
+
+        # Confirmed 3m swing points: two candles on each side; only use once confirmed.
+        for j in range(max(j0 + 5, 5), len(bars3)-3):
+            if last_exit_time is not None and times3.iloc[j] <= last_exit_time:
+                continue
+            # Sweep a confirmed pivot, then close through the opposite confirmed pivot (MSS).
+            if context_side == "SHORT":
+                sh_idx = next((k for k in range(j-3, 1, -1)
+                    if k+2 < j and h3[k] > h3[k-1] and h3[k] > h3[k-2]
+                    and h3[k] >= h3[k+1] and h3[k] >= h3[k+2]), None)
+                sl_idx = next((k for k in range(j-3, 1, -1)
+                    if k+2 < j and l3[k] < l3[k-1] and l3[k] < l3[k-2]
+                    and l3[k] <= l3[k+1] and l3[k] <= l3[k+2]), None)
+                if sh_idx is None or sl_idx is None or sh_idx >= j or sl_idx >= j:
+                    continue
+                swept_high = float(h3[sh_idx])
+                if h3[j] <= swept_high or c3[j] >= l3[sl_idx]:
+                    continue
+                # Bearish FVG: high of current candle below low two candles earlier.
+                fvg_top, fvg_bottom = float(l3[j-2]), float(h3[j])
+                if fvg_top <= fvg_bottom or c3[j] >= o3[j]:
+                    continue
+                side, stop = "SHORT", swept_high
+            else:
+                sh_idx = next((k for k in range(j-3, 1, -1)
+                    if k+2 < j and h3[k] > h3[k-1] and h3[k] > h3[k-2]
+                    and h3[k] >= h3[k+1] and h3[k] >= h3[k+2]), None)
+                sl_idx = next((k for k in range(j-3, 1, -1)
+                    if k+2 < j and l3[k] < l3[k-1] and l3[k] < l3[k-2]
+                    and l3[k] <= l3[k+1] and l3[k] <= l3[k+2]), None)
+                if sh_idx is None or sl_idx is None or sh_idx >= j or sl_idx >= j:
+                    continue
+                swept_low = float(l3[sl_idx])
+                if l3[j] >= swept_low or c3[j] <= h3[sh_idx]:
+                    continue
+                # Bullish FVG: low of current candle above high two candles earlier.
+                fvg_bottom, fvg_top = float(h3[j-2]), float(l3[j])
+                if fvg_top <= fvg_bottom or c3[j] <= o3[j]:
+                    continue
+                side, stop = "LONG", swept_low
+
+            # Wait for first retrace into the FVG; enter at the gap midpoint.
+            entry_idx, entry = None, (fvg_top + fvg_bottom) / 2.0
+            for q in range(j+1, min(j+max_hold, len(bars3)-1)):
+                overlaps = l3[q] <= fvg_top and h3[q] >= fvg_bottom
+                if overlaps:
+                    entry_idx = q
+                    break
+                # Invalidate if price reaches stop before the limit retest.
+                if (side == "SHORT" and h3[q] >= stop) or (side == "LONG" and l3[q] <= stop):
+                    break
+            if entry_idx is None:
+                continue
+            risk = stop-entry if side == "SHORT" else entry-stop
+            if risk <= 0:
+                continue
+            target = entry-2.0*risk if side == "SHORT" else entry+2.0*risk
+            xi = min(entry_idx+max_hold, len(bars3)-1)
+            exit_price, reason = float(c3[xi]), "TIME"
+            for q in range(entry_idx, xi+1):
+                stop_hit, target_hit = ((h3[q] >= stop, l3[q] <= target) if side == "SHORT"
+                                        else (l3[q] <= stop, h3[q] >= target))
+                if stop_hit:
+                    xi, exit_price, reason = q, stop, "STOP"
+                    break
+                if target_hit:
+                    xi, exit_price, reason = q, target, "TARGET"
+                    break
+            gross = entry-exit_price if side == "SHORT" else exit_price-entry
+            es, xs = spr3[entry_idx], spr3[xi]
+            if np.isfinite(es) and np.isfinite(xs):
+                cost, source = max(0.0, es)/2 + max(0.0, xs)/2, "CSV 3m entry/exit spread"
+            else:
+                cost, source = max(0.0, spread_usd), "Manual fallback"
+            slip = 2 * max(0.0, slippage_usd)
+            net_r = (gross-cost-slip)/risk
+            trades.append({"Entry time (UTC)":str(times3.iloc[entry_idx]),"Side":side,
+                "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
+                "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
+                "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
+                "Net R":net_r,"Bars held (3m)":xi-entry_idx,
+                "Setup":"15m sweep + 3m swing sweep/MSS + FVG retest","4H bias":bias})
+            last_exit_time = times3.iloc[xi]
+            break
+
+    result = pd.DataFrame(trades)
     if result.empty:
-        return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,"net_r":0.0,"max_drawdown_r":0.0,
-                       "candles_15m":int(len(bars15)),"candles_3m":int(len(bars3)),
-                       "bias_filter":"4H EMA233; only trade with completed 4H trend"}
-    wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
-    eq=result["Net R"].cumsum()
-    dd=eq-eq.cummax().clip(lower=0)
-    gl=abs(float(losses.sum()))
-    metrics={"trades":int(len(result)),"win_rate":float((result["Net R"]>0).mean()*100),
-        "profit_factor":float(wins.sum()/gl) if gl else float("inf"),
+        return result, {"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
+            "net_r":0.0,"max_drawdown_r":0.0,"candles_15m":int(len(bars15)),
+            "candles_3m":int(len(bars3)),"bias_filter":"4H EMA233; completed candles only"}
+    wins, losses = result.loc[result["Net R"]>0,"Net R"], result.loc[result["Net R"]<0,"Net R"]
+    equity = result["Net R"].cumsum()
+    drawdown = equity-equity.cummax().clip(lower=0)
+    gross_loss = abs(float(losses.sum()))
+    metrics = {"trades":int(len(result)),
+        "win_rate":float((result["Net R"]>0).mean()*100),
+        "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
-        "max_drawdown_r":float(abs(dd.min())),"candles_15m":int(len(bars15)),
-        "candles_3m":int(len(bars3)),
-        "bias_filter":"4H EMA233; only trade with completed 4H trend"}
-    return result,metrics
+        "max_drawdown_r":float(abs(drawdown.min())),"candles_15m":int(len(bars15)),
+        "candles_3m":int(len(bars3)),"bias_filter":"4H EMA233; completed candles only",
+        "target_risk_reward":"1:2"}
+    return result, metrics
 
 def calculate_ema(values, period):
     if len(values) < period:
@@ -833,7 +877,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["Video: 15m Sweep + 3m Entry", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("Video:"):
-        st.caption("Video-derived 15-minute setup with a strict 4H EMA233 directional bias: only LONG above the completed 4H EMA233 and only SHORT below it. Counter-bias trades are blocked; neutral/unavailable bias produces no trade. Uses only completed 4H candles to avoid look-ahead.")
+        st.caption("15m liquidity sweep context, then 3m swing high/low sweep + market-structure shift (close beyond opposite swing) + Fair Value Gap formation and midpoint retest entry. Stop at swept 3m swing; fixed 1:2 target. 4H EMA233 completed-candle bias blocks counter-trend trades. Long and short setups enabled.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
