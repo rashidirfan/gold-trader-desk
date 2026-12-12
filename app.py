@@ -687,14 +687,31 @@ with tabs[9]:
     with bt4:
         bt_slippage = st.number_input("Slippage per side (USD/oz)", min_value=0.0, value=0.10, step=0.05)
     if backtest_file is not None:
-        try:
-            import pandas as pd
-            bt_frame = pd.read_csv(backtest_file)
-            bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
-            bt_trades, bt_metrics = run_sweep_bos_retest_backtest(
-                bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
-                spread_usd=float(bt_spread), slippage_usd=float(bt_slippage)
-            )
+        st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
+        if st.button("Run Backtest", type="primary", key="run_xau_backtest"):
+            try:
+                import pandas as pd
+                with st.spinner("Reading 1.3 million historical candles and running the strategy..."):
+                    backtest_file.seek(0)
+                    bt_frame = pd.read_csv(backtest_file, low_memory=False)
+                    bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
+                    bt_trades, bt_metrics = run_sweep_bos_retest_backtest(
+                        bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
+                        spread_usd=float(bt_spread), slippage_usd=float(bt_slippage)
+                    )
+                    st.session_state["xau_bt_trades"] = bt_trades
+                    st.session_state["xau_bt_metrics"] = bt_metrics
+                    st.session_state["xau_bt_filename"] = backtest_file.name
+                    st.session_state["xau_bt_settings"] = {
+                        "lookback": int(bt_lookback), "rr": float(bt_rr),
+                        "slippage": float(bt_slippage)
+                    }
+            except Exception as e:
+                st.error(f"Backtest could not run: {e}")
+        if "xau_bt_metrics" in st.session_state:
+            bt_metrics = st.session_state["xau_bt_metrics"]
+            bt_trades = st.session_state["xau_bt_trades"]
+            st.caption(f"Last run: {st.session_state.get('xau_bt_filename', 'CSV')} | Settings: {st.session_state.get('xau_bt_settings', {})}")
             if bt_metrics["trades"] == 0:
                 st.warning("No qualifying trades found with these rules and this dataset.")
             else:
@@ -709,8 +726,8 @@ with tabs[9]:
                 st.dataframe(bt_trades, use_container_width=True, hide_index=True)
                 st.download_button("Download trade log CSV", bt_trades.to_csv(index=False).encode("utf-8"),
                                    file_name="xauusd_backtest_trade_log.csv", mime="text/csv")
-        except Exception as e:
-            st.error(f"Backtest could not run: {e}")
+        else:
+            st.caption("Upload complete. Press Run Backtest when ready.")
     st.warning("Research tool only. If spread_close is present, midpoint-price backtests use half the entry spread plus half the exit spread, plus configured slippage. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
 
 with tabs[10]:
