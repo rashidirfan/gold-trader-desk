@@ -54,7 +54,7 @@ st.set_page_config(
 
 st.title("🟡 Gold Trader Desk")
 st.caption("Professional XAUUSD Analysis Dashboard | Analysis Only")
-@st.fragment(run_every="5s")
+@st.fragment(run_every="1s")
 def live_market_panel():
     st.subheader("🌍 Live Market Reference")
 
@@ -91,7 +91,7 @@ def live_market_panel():
         except Exception as e:
             st.error(f"BTC feed unavailable: {e}")
 
-    st.caption("Auto-refresh attempt: every 5 seconds. Rolling charts show recent sampled prices. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
+    st.caption("Auto-refresh attempt: every 1 second. Rolling charts show recent sampled prices. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
 
 live_market_panel()
 
