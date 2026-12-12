@@ -167,8 +167,8 @@ try:
         gold_times = [item["time"] for item in gold_candles]
         gold_closes = [item["close"] for item in gold_candles]
         gold_fig = make_subplots(
-            rows=2, cols=1, shared_xaxes=True,
-            vertical_spacing=0.06, row_heights=[0.72, 0.28]
+            rows=3, cols=1, shared_xaxes=True,
+            vertical_spacing=0.05, row_heights=[0.60, 0.20, 0.20]
         )
         gold_fig.add_trace(go.Candlestick(
             x=gold_times,
@@ -195,7 +195,7 @@ try:
                 mode="lines",
                 name="EMA 233",
                 line=dict(width=2)
-            ))
+            ), row=1, col=1)
         else:
             st.warning(
                 f"EMA 233 needs at least 233 candles; this feed returned {len(gold_closes)}."
@@ -235,6 +235,47 @@ try:
         else:
             st.warning("RSI 14 needs at least 15 candles.")
 
+        # MACD (12, 26, 9): EMA12 minus EMA26, with a 9-period signal line.
+        def ema_series(values, period):
+            alpha = 2 / (period + 1)
+            result = [None] * (period - 1)
+            current = sum(values[:period]) / period
+            result.append(current)
+            for value in values[period:]:
+                current = alpha * value + (1 - alpha) * current
+                result.append(current)
+            return result
+
+        if len(gold_closes) >= 34:
+            ema12 = ema_series(gold_closes, 12)
+            ema26 = ema_series(gold_closes, 26)
+            macd_values = [
+                (ema12[i] - ema26[i]) if ema12[i] is not None and ema26[i] is not None else None
+                for i in range(len(gold_closes))
+            ]
+            valid_macd = [value for value in macd_values if value is not None]
+            signal_valid = ema_series(valid_macd, 9)
+            signal_values = [None] * (len(gold_closes) - len(signal_valid)) + signal_valid
+            histogram = [
+                (macd_values[i] - signal_values[i])
+                if macd_values[i] is not None and signal_values[i] is not None else None
+                for i in range(len(gold_closes))
+            ]
+            gold_fig.add_trace(go.Bar(
+                x=gold_times, y=histogram, name="MACD Histogram", opacity=0.55
+            ), row=3, col=1)
+            gold_fig.add_trace(go.Scatter(
+                x=gold_times, y=macd_values, mode="lines",
+                name="MACD", line=dict(width=1.5)
+            ), row=3, col=1)
+            gold_fig.add_trace(go.Scatter(
+                x=gold_times, y=signal_values, mode="lines",
+                name="Signal 9", line=dict(width=1.5)
+            ), row=3, col=1)
+            gold_fig.add_hline(y=0, line_dash="dash", row=3, col=1)
+        else:
+            st.warning("MACD 12, 26, 9 needs at least 34 candles.")
+
         gold_fig.update_layout(
             height=680,
             xaxis_rangeslider_visible=False,
@@ -245,6 +286,7 @@ try:
             showlegend=True
         )
         gold_fig.update_yaxes(title_text="RSI", range=[0, 100], row=2, col=1)
+        gold_fig.update_yaxes(title_text="MACD", row=3, col=1)
         st.plotly_chart(gold_fig, use_container_width=True, config={"displayModeBar": True})
         st.caption(
             f"Showing {len(gold_candles)} candles | Feed: {str(gold_status).upper()} | "
