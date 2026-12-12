@@ -302,10 +302,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                 continue
             # Sweep a confirmed pivot, then close through the opposite confirmed pivot (MSS).
             if context_side == "SHORT":
-                sh_idx = next((k for k in range(j-3, 1, -1)
+                sh_idx = next((k for k in range(j-3, max(1, j-50), -1)
                     if k+2 < j and h3[k] > h3[k-1] and h3[k] > h3[k-2]
                     and h3[k] >= h3[k+1] and h3[k] >= h3[k+2]), None)
-                sl_idx = next((k for k in range(j-3, 1, -1)
+                sl_idx = next((k for k in range(j-3, max(1, j-50), -1)
                     if k+2 < j and l3[k] < l3[k-1] and l3[k] < l3[k-2]
                     and l3[k] <= l3[k+1] and l3[k] <= l3[k+2]), None)
                 if sh_idx is None or sl_idx is None or sh_idx >= j or sl_idx >= j:
@@ -319,10 +319,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                     continue
                 side, stop = "SHORT", swept_high
             else:
-                sh_idx = next((k for k in range(j-3, 1, -1)
+                sh_idx = next((k for k in range(j-3, max(1, j-50), -1)
                     if k+2 < j and h3[k] > h3[k-1] and h3[k] > h3[k-2]
                     and h3[k] >= h3[k+1] and h3[k] >= h3[k+2]), None)
-                sl_idx = next((k for k in range(j-3, 1, -1)
+                sl_idx = next((k for k in range(j-3, max(1, j-50), -1)
                     if k+2 < j and l3[k] < l3[k-1] and l3[k] < l3[k-2]
                     and l3[k] <= l3[k+1] and l3[k] <= l3[k+2]), None)
                 if sh_idx is None or sl_idx is None or sh_idx >= j or sl_idx >= j:
