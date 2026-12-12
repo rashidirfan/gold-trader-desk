@@ -272,8 +272,14 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     spr=bars3["spread_close"].to_numpy(float) if "spread_close" in bars3 else np.full(len(bars3),np.nan)
     times=pd.to_datetime(bars3["_time"],utc=True)
     trades=[]
+    diagnostics={"bars_5m":int(len(bars3)),"bars_with_30m_ema":int(bars3["_ema30"].notna().sum()),
+        "bars_above_30m_ema":int((bars3["close"]>bars3["_ema30"]).sum()),
+        "bars_below_30m_ema":int((bars3["close"]<bars3["_ema30"]).sum()),
+        "pivot_pairs":0,"sweep_events":0,"mss_fvg_setups":0,
+        "ema_direction_pass":0,"fvg_retests":0,"entries":0,
+        "invalidated_before_mss":0,"no_retest_or_ema_reject":0}
     last_exit_time=None
-    # Sweep first; allow MSS/FVG to confirm in a later candle (up to 12 bars).
+    # Sweep first; allow MSS/FVG to confirm in a later bar (up to 12 bars).
     for j in range(5,len(bars3)-20):
         if last_exit_time is not None and times.iloc[j]<=last_exit_time:
             continue
@@ -283,12 +289,14 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             if k+2<j and l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]),None)
         if sh is None or sl is None:
             continue
+        diagnostics["pivot_pairs"]+=1
         swept_low,swept_high=float(l[sl]),float(h[sh])
         # Detect either side's liquidity raid on this candle.
         long_sweep = l[j] < swept_low
         short_sweep = h[j] > swept_high
         if not long_sweep and not short_sweep:
             continue
+        diagnostics["sweep_events"]+=1
 
         setup=None
         # After the raid, wait for displacement/MSS and an FVG to form.
@@ -307,15 +315,19 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             if short_sweep and h[q] > swept_high:
                 short_sweep=False
             if not long_sweep and not short_sweep:
+                diagnostics["invalidated_before_mss"]+=1
                 break
         if setup is None:
             continue
+        diagnostics["mss_fvg_setups"]+=1
         side,stop,fvg_bottom,fvg_top,confirm_idx=setup
         if fvg_top<=fvg_bottom:
             continue
         # Enter at the FVG midpoint on its first later retest.
         entry=(fvg_top+fvg_bottom)/2.0
         entry_idx=None
+        ema_pass_seen=False
+        retest_seen=False
         for q in range(confirm_idx+1,min(confirm_idx+max_hold,len(bars3)-1)):
             ema30=bars3["_ema30"].iloc[q]
             if not np.isfinite(ema30):
@@ -324,15 +336,22 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                 continue
             if side=="SHORT" and cl[q]>=ema30:
                 continue
+            ema_pass_seen=True
             if l[q]<=fvg_top and h[q]>=fvg_bottom:
+                retest_seen=True
+                diagnostics["fvg_retests"]+=1
                 if (side=="LONG" and l[q]<=stop) or (side=="SHORT" and h[q]>=stop):
                     break
                 entry_idx=q
                 break
             if (side=="LONG" and l[q]<=stop) or (side=="SHORT" and h[q]>=stop):
                 break
+        if ema_pass_seen:
+            diagnostics["ema_direction_pass"]+=1
         if entry_idx is None:
+            diagnostics["no_retest_or_ema_reject"]+=1
             continue
+        diagnostics["entries"]+=1
         risk=entry-stop if side=="LONG" else stop-entry
         if risk<=0:
             continue
@@ -369,7 +388,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
             "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
-            "bias_filter":"30m EMA233","target_risk_reward":"1:2"}
+            "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
     drawdown=equity-equity.cummax().clip(lower=0)
@@ -906,6 +925,8 @@ with tabs[9]:
             st.caption(f"Last run: {st.session_state.get('xau_bt_filename', 'CSV')} | Settings: {st.session_state.get('xau_bt_settings', {})}")
             if bt_metrics["trades"] == 0:
                 st.warning("No qualifying trades found with these rules and this dataset.")
+                st.write("Setup diagnostics (where candidates are being filtered):")
+                st.json(bt_metrics.get("diagnostics", {}))
             else:
                 st.metric("Valid candles processed", len(bt_frame))
                 m1, m2, m3, m4, m5 = st.columns(5)
