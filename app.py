@@ -163,14 +163,39 @@ try:
         gold_tf, gold_ranges[gold_tf]
     )
     if gold_candles:
+        gold_times = [item["time"] for item in gold_candles]
+        gold_closes = [item["close"] for item in gold_candles]
         gold_fig = go.Figure(data=[go.Candlestick(
-            x=[item["time"] for item in gold_candles],
+            x=gold_times,
             open=[item["open"] for item in gold_candles],
             high=[item["high"] for item in gold_candles],
             low=[item["low"] for item in gold_candles],
-            close=[item["close"] for item in gold_candles],
+            close=gold_closes,
             name="XAU/USD"
         )])
+
+        # EMA 233: seed with the first 233-candle SMA, then apply the EMA recurrence.
+        ema_period = 233
+        if len(gold_closes) >= ema_period:
+            alpha = 2 / (ema_period + 1)
+            ema_values = [None] * (ema_period - 1)
+            ema_current = sum(gold_closes[:ema_period]) / ema_period
+            ema_values.append(ema_current)
+            for close_price in gold_closes[ema_period:]:
+                ema_current = alpha * close_price + (1 - alpha) * ema_current
+                ema_values.append(ema_current)
+            gold_fig.add_trace(go.Scatter(
+                x=gold_times,
+                y=ema_values,
+                mode="lines",
+                name="EMA 233",
+                line=dict(width=2)
+            ))
+        else:
+            st.warning(
+                f"EMA 233 needs at least 233 candles; this feed returned {len(gold_closes)}."
+            )
+
         gold_fig.update_layout(
             height=520,
             xaxis_rangeslider_visible=False,
