@@ -896,7 +896,7 @@ with tabs[9]:
         bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
         bt_slippage = st.number_input("Slippage per side (USD/oz)", min_value=0.0, value=0.10, step=0.05)
-    bt_start_utc = st.text_input("Backtest start (UTC)", value="2026-03-18 09:50:00+00:00", help="Only candles at or after this UTC timestamp will be tested. Leave blank to use the full file.")
+    bt_start_utc = st.text_input("Backtest start (UTC)", value="", help="Leave blank (default) to test the FULL uploaded CSV. Enter a UTC timestamp only if you intentionally want a partial-period test.")
     if backtest_file is not None:
         st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
         if st.button("Run Backtest", type="primary", key="run_xau_backtest"):
