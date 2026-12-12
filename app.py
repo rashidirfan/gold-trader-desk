@@ -56,7 +56,7 @@ def get_gold_ohlc(interval, chart_range):
 
 
 def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
-                                  retest_bars=5, reward_risk=2.0,
+                                  retest_bars=5, reward_risk=3.0,
                                   spread_usd=0.30, slippage_usd=0.10,
                                   max_hold=120, start_time_utc=None):
     """Vectorized rolling-level preparation with conservative OHLC trade simulation."""
@@ -882,7 +882,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. SL at swept swing; target 1:2.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. SL at swept swing; target 1:3.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
@@ -891,7 +891,7 @@ with tabs[9]:
     with bt1:
         bt_lookback = st.number_input("Sweep lookback", min_value=3, max_value=100, value=10, step=1)
     with bt2:
-        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
+        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=3.0, step=0.5)
     with bt3:
         bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
