@@ -358,24 +358,16 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
         if risk<=0:
             continue
         target=entry+float(reward_risk)*risk if side=="LONG" else entry-float(reward_risk)*risk
-        breakeven_trigger=entry+risk if side=="LONG" else entry-risk
         xi=min(entry_idx+max_hold,len(bars3)-1)
         exit_price,reason=float(cl[xi]),"TIME"
-        breakeven_active=False
         for q in range(entry_idx,xi+1):
-            # Conservative OHLC handling: the original stop is checked before a
-            # 1R trigger on the same candle; breakeven protection starts next bar.
-            active_stop=entry if breakeven_active else stop
-            stop_hit,target_hit=((l[q]<=active_stop,h[q]>=target) if side=="LONG" else (h[q]>=active_stop,l[q]<=target))
+            stop_hit,target_hit=((l[q]<=stop,h[q]>=target) if side=="LONG" else (h[q]>=stop,l[q]<=target))
             if stop_hit:
-                xi,exit_price,reason=q,active_stop,("BREAKEVEN" if breakeven_active else "STOP")
+                xi,exit_price,reason=q,stop,"STOP"
                 break
             if target_hit:
                 xi,exit_price,reason=q,target,"TARGET"
                 break
-            trigger_hit=(h[q]>=breakeven_trigger) if side=="LONG" else (l[q]<=breakeven_trigger)
-            if trigger_hit and not breakeven_active:
-                breakeven_active=True
         gross=exit_price-entry if side=="LONG" else entry-exit_price
         es,xs=spr[entry_idx],spr[xi]
         if np.isfinite(es) and np.isfinite(xs):
@@ -390,7 +382,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
             "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
             "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
             "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
-            "Net R":net_r,"Breakeven moved":breakeven_active,"Breakeven trigger":breakeven_trigger,"Bars held (5m)":xi-entry_idx,
+            "Net R":net_r,"Bars held (5m)":xi-entry_idx,
             "30m EMA233":float(bars3["_ema30"].iloc[entry_idx]),
             "Setup":"5m sweep → MSS → FVG retest","EMA filter":"30m EMA233"})
         last_exit_time=times.iloc[xi]
@@ -398,7 +390,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
             "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
-            "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","breakeven_trigger":"1R","diagnostics":diagnostics}
+            "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","diagnostics":diagnostics}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
     drawdown=equity-equity.cummax().clip(lower=0)
@@ -407,7 +399,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
         "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
-        "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","breakeven_trigger":"1R","diagnostics":diagnostics}
+        "bias_filter":"30m EMA233","target_risk_reward":f"1:{float(reward_risk):g}","diagnostics":diagnostics}
     return result,metrics
 
 
@@ -890,7 +882,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. Initial SL is $2 beyond the swept swing high/low; at +1R it moves to breakeven. Final target uses the selected R multiple.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. Initial SL is $2 beyond the swept swing high/low and stays fixed; final target uses the selected R multiple.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
