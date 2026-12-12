@@ -54,6 +54,135 @@ def get_gold_ohlc(interval, chart_range):
     state = data.get("data_state", {})
     return candles, data.get("interval", interval), state.get("status", "unknown"), state.get("as_of", "Unknown")
 
+
+def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
+                                  retest_bars=5, reward_risk=2.0,
+                                  spread_usd=0.30, slippage_usd=0.10,
+                                  max_hold=120):
+    """Conservative OHLC backtest; stop is assumed first if stop and target touch in one bar."""
+    import pandas as pd
+
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(set(frame.columns)):
+        raise ValueError("CSV must contain open, high, low and close columns.")
+    data = frame.copy()
+    for column in required:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+    data = data.dropna(subset=list(required)).reset_index(drop=True)
+    if len(data) < max(lookback, structure_lookback) + 20:
+        raise ValueError("Not enough valid candles for this strategy.")
+    if (data["high"] < data["low"]).any():
+        raise ValueError("CSV contains candles where high is below low.")
+
+    trades = []
+    i = lookback
+    round_trip_cost = max(0.0, spread_usd) + 2 * max(0.0, slippage_usd)
+    while i < len(data) - 3:
+        prior = data.iloc[i-lookback:i]
+        candle = data.iloc[i]
+        swing_low = float(prior["low"].min())
+        swing_high = float(prior["high"].max())
+        side = None
+        level = None
+        stop_anchor = None
+
+        if float(candle["low"]) < swing_low and float(candle["close"]) > swing_low:
+            side, level, stop_anchor = "LONG", swing_low, float(candle["low"])
+        elif float(candle["high"]) > swing_high and float(candle["close"]) < swing_high:
+            side, level, stop_anchor = "SHORT", swing_high, float(candle["high"])
+        if side is None:
+            i += 1
+            continue
+
+        bos_index = None
+        bos_level = None
+        bos_end = min(i + 11, len(data) - 1)
+        for j in range(i + 1, bos_end):
+            structure = data.iloc[max(0, j-structure_lookback):j]
+            if len(structure) < structure_lookback:
+                continue
+            if side == "LONG" and float(data.iloc[j]["close"]) > float(structure["high"].max()):
+                bos_index, bos_level = j, float(structure["high"].max())
+                break
+            if side == "SHORT" and float(data.iloc[j]["close"]) < float(structure["low"].min()):
+                bos_index, bos_level = j, float(structure["low"].min())
+                break
+        if bos_index is None:
+            i += 1
+            continue
+
+        retest_index = None
+        retest_end = min(bos_index + retest_bars + 1, len(data) - 1)
+        tolerance = max(0.05, abs(bos_level) * 0.00005)
+        for j in range(bos_index + 1, retest_end):
+            bar = data.iloc[j]
+            if side == "LONG" and float(bar["low"]) <= bos_level + tolerance and float(bar["close"]) >= bos_level:
+                retest_index = j
+                break
+            if side == "SHORT" and float(bar["high"]) >= bos_level - tolerance and float(bar["close"]) <= bos_level:
+                retest_index = j
+                break
+        if retest_index is None or retest_index + 1 >= len(data):
+            i += 1
+            continue
+
+        entry_index = retest_index + 1
+        entry = float(data.iloc[entry_index]["open"])
+        stop = stop_anchor
+        risk_distance = (entry - stop) if side == "LONG" else (stop - entry)
+        if risk_distance <= 0:
+            i = entry_index + 1
+            continue
+        target = entry + reward_risk * risk_distance if side == "LONG" else entry - reward_risk * risk_distance
+        exit_index = min(entry_index + max_hold, len(data) - 1)
+        exit_price = float(data.iloc[exit_index]["close"])
+        exit_reason = "TIME"
+        for j in range(entry_index, exit_index + 1):
+            bar = data.iloc[j]
+            if side == "LONG":
+                stop_hit = float(bar["low"]) <= stop
+                target_hit = float(bar["high"]) >= target
+            else:
+                stop_hit = float(bar["high"]) >= stop
+                target_hit = float(bar["low"]) <= target
+            if stop_hit:
+                exit_index, exit_price, exit_reason = j, stop, "STOP"
+                break
+            if target_hit:
+                exit_index, exit_price, exit_reason = j, target, "TARGET"
+                break
+
+        gross = (exit_price - entry) if side == "LONG" else (entry - exit_price)
+        net_r = (gross - round_trip_cost) / risk_distance
+        stamp_col = next((col for col in ["time", "timestamp", "datetime", "date"] if col in data.columns), None)
+        trade_time = str(data.iloc[entry_index][stamp_col]) if stamp_col else str(entry_index)
+        trades.append({
+            "Entry time": trade_time, "Side": side, "Entry": entry, "Stop": stop,
+            "Target": target, "Exit": exit_price, "Exit reason": exit_reason,
+            "Net R": net_r, "Bars held": exit_index - entry_index
+        })
+        i = exit_index + 1
+
+    results = pd.DataFrame(trades)
+    if results.empty:
+        return results, {"trades": 0, "win_rate": 0.0, "profit_factor": 0.0,
+                         "expectancy": 0.0, "net_r": 0.0, "max_drawdown_r": 0.0}
+    wins = results.loc[results["Net R"] > 0, "Net R"]
+    losses = results.loc[results["Net R"] < 0, "Net R"]
+    equity = results["Net R"].cumsum()
+    drawdown = equity - equity.cummax().clip(lower=0)
+    gross_loss = abs(float(losses.sum()))
+    metrics = {
+        "trades": int(len(results)),
+        "win_rate": float((results["Net R"] > 0).mean() * 100),
+        "profit_factor": float(wins.sum() / gross_loss) if gross_loss > 0 else float("inf"),
+        "expectancy": float(results["Net R"].mean()),
+        "net_r": float(results["Net R"].sum()),
+        "max_drawdown_r": float(abs(drawdown.min()))
+    }
+    return results, metrics
+
+
 def calculate_ema(values, period):
     if len(values) < period:
         return []
@@ -530,9 +659,44 @@ with tabs[8]:
 
 with tabs[9]:
     st.header("Historical Backtesting")
-    st.write("Planned strategy: Liquidity Sweep → BOS/CHoCH → Retest")
-    st.write("Planned metrics: Win rate, Profit Factor, Expectancy, Drawdown and Trade Log.")
-    st.info("Backtesting engine will be added in a later step.")
+    st.write("Strategy: Liquidity sweep → BOS → retest → next-candle-open entry.")
+    st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional time column: time, timestamp, datetime or date.")
+    backtest_file = st.file_uploader("Upload XAUUSD historical candles (CSV)", type=["csv"], key="backtest_csv")
+    bt1, bt2, bt3, bt4 = st.columns(4)
+    with bt1:
+        bt_lookback = st.number_input("Sweep lookback", min_value=3, max_value=100, value=10, step=1)
+    with bt2:
+        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
+    with bt3:
+        bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
+    with bt4:
+        bt_slippage = st.number_input("Slippage per side (USD/oz)", min_value=0.0, value=0.10, step=0.05)
+    if backtest_file is not None:
+        try:
+            import pandas as pd
+            bt_frame = pd.read_csv(backtest_file)
+            bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
+            bt_trades, bt_metrics = run_sweep_bos_retest_backtest(
+                bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
+                spread_usd=float(bt_spread), slippage_usd=float(bt_slippage)
+            )
+            if bt_metrics["trades"] == 0:
+                st.warning("No qualifying trades found with these rules and this dataset.")
+            else:
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Trades", bt_metrics["trades"])
+                m2.metric("Win rate", f'{bt_metrics["win_rate"]:.1f}%')
+                pf = "∞" if bt_metrics["profit_factor"] == float("inf") else f'{bt_metrics["profit_factor"]:.2f}'
+                m3.metric("Profit factor", pf)
+                m4.metric("Expectancy", f'{bt_metrics["expectancy"]:.3f} R')
+                m5.metric("Net result", f'{bt_metrics["net_r"]:.2f} R')
+                st.metric("Maximum drawdown", f'{bt_metrics["max_drawdown_r"]:.2f} R')
+                st.dataframe(bt_trades, use_container_width=True, hide_index=True)
+                st.download_button("Download trade log CSV", bt_trades.to_csv(index=False).encode("utf-8"),
+                                   file_name="xauusd_backtest_trade_log.csv", mime="text/csv")
+        except Exception as e:
+            st.error(f"Backtest could not run: {e}")
+    st.warning("Research tool only. This simplified OHLC model assumes stop-first when stop and target are touched in one candle; spread/slippage are approximate. Results are not a guarantee of future performance.")
 
 with tabs[10]:
     st.header("Research & Intelligence")
