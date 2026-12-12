@@ -304,10 +304,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=3.0,
             if q>j+12:
                 break
             if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
-                setup=("LONG",swept_low,float(h[q-2]),float(l[q]),q)
+                setup=("LONG",swept_low-2.0,float(h[q-2]),float(l[q]),q)
                 break
             if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
-                setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
+                setup=("SHORT",swept_high+2.0,float(h[q]),float(l[q-2]),q)
                 break
             # The sweep candle itself is allowed to pierce the level.
             # Only a later candle making a fresh extreme invalidates the setup.
@@ -890,7 +890,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. At +1R, stop moves to breakeven; final target uses the selected R multiple.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. Initial SL is $2 beyond the swept swing high/low; at +1R it moves to breakeven. Final target uses the selected R multiple.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
