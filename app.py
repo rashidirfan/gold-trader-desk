@@ -3,6 +3,7 @@ import streamlit as st
 from datetime import datetime, timezone
 import json
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from urllib.request import Request, urlopen
 @st.cache_data(ttl=5)
 def get_gold_spot():
@@ -165,14 +166,18 @@ try:
     if gold_candles:
         gold_times = [item["time"] for item in gold_candles]
         gold_closes = [item["close"] for item in gold_candles]
-        gold_fig = go.Figure(data=[go.Candlestick(
+        gold_fig = make_subplots(
+            rows=2, cols=1, shared_xaxes=True,
+            vertical_spacing=0.06, row_heights=[0.72, 0.28]
+        )
+        gold_fig.add_trace(go.Candlestick(
             x=gold_times,
             open=[item["open"] for item in gold_candles],
             high=[item["high"] for item in gold_candles],
             low=[item["low"] for item in gold_candles],
             close=gold_closes,
             name="XAU/USD"
-        )])
+        ), row=1, col=1)
 
         # EMA 233: seed with the first 233-candle SMA, then apply the EMA recurrence.
         ema_period = 233
@@ -196,14 +201,50 @@ try:
                 f"EMA 233 needs at least 233 candles; this feed returned {len(gold_closes)}."
             )
 
+        # RSI 14 using Wilder smoothing.
+        rsi_period = 14
+        if len(gold_closes) > rsi_period:
+            changes = [gold_closes[i] - gold_closes[i - 1] for i in range(1, len(gold_closes))]
+            gains = [max(change, 0.0) for change in changes]
+            losses = [max(-change, 0.0) for change in changes]
+            avg_gain = sum(gains[:rsi_period]) / rsi_period
+            avg_loss = sum(losses[:rsi_period]) / rsi_period
+            rsi_values = [None] * rsi_period
+
+            def calculate_rsi(gain, loss):
+                if loss == 0:
+                    return 100.0 if gain > 0 else 50.0
+                relative_strength = gain / loss
+                return 100 - (100 / (1 + relative_strength))
+
+            rsi_values.append(calculate_rsi(avg_gain, avg_loss))
+            for index in range(rsi_period, len(gains)):
+                avg_gain = ((avg_gain * (rsi_period - 1)) + gains[index]) / rsi_period
+                avg_loss = ((avg_loss * (rsi_period - 1)) + losses[index]) / rsi_period
+                rsi_values.append(calculate_rsi(avg_gain, avg_loss))
+
+            gold_fig.add_trace(go.Scatter(
+                x=gold_times,
+                y=rsi_values,
+                mode="lines",
+                name="RSI 14",
+                line=dict(width=1.6)
+            ), row=2, col=1)
+            gold_fig.add_hline(y=70, line_dash="dash", row=2, col=1)
+            gold_fig.add_hline(y=30, line_dash="dash", row=2, col=1)
+        else:
+            st.warning("RSI 14 needs at least 15 candles.")
+
         gold_fig.update_layout(
-            height=520,
+            height=680,
             xaxis_rangeslider_visible=False,
             template="plotly_dark",
             margin=dict(l=10, r=10, t=25, b=10),
             yaxis_title="Price (USD per troy oz)",
-            xaxis_title="Time (UTC)"
+            xaxis_title="Time (UTC)",
+            showlegend=True
         )
+        gold_fig.update_yaxes(title_text="RSI", range=[0, 100], row=2, col=1)
         st.plotly_chart(gold_fig, use_container_width=True, config={"displayModeBar": True})
         st.caption(
             f"Showing {len(gold_candles)} candles | Feed: {str(gold_status).upper()} | "
