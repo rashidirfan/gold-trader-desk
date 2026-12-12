@@ -74,9 +74,12 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
     if (data["high"] < data["low"]).any():
         raise ValueError("CSV contains candles where high is below low.")
 
+    has_spread_data = "spread_close" in data.columns
+    if has_spread_data:
+        data["spread_close"] = pd.to_numeric(data["spread_close"], errors="coerce")
     trades = []
     i = lookback
-    round_trip_cost = max(0.0, spread_usd) + 2 * max(0.0, slippage_usd)
+    manual_round_trip_cost = max(0.0, spread_usd) + 2 * max(0.0, slippage_usd)
     while i < len(data) - 3:
         prior = data.iloc[i-lookback:i]
         candle = data.iloc[i]
@@ -153,12 +156,24 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
                 break
 
         gross = (exit_price - entry) if side == "LONG" else (entry - exit_price)
+        entry_spread = data.iloc[entry_index]["spread_close"] if has_spread_data else float("nan")
+        exit_spread = data.iloc[exit_index]["spread_close"] if has_spread_data else float("nan")
+        if has_spread_data and pd.notna(entry_spread) and pd.notna(exit_spread):
+            # Mid-price candles: half-spread on entry plus half-spread on exit.
+            round_trip_cost = max(0.0, float(entry_spread)) / 2 + max(0.0, float(exit_spread)) / 2
+            spread_source = "CSV entry/exit spread"
+        else:
+            round_trip_cost = manual_round_trip_cost
+            spread_source = "Manual fallback"
+        round_trip_cost += 2 * max(0.0, slippage_usd)
         net_r = (gross - round_trip_cost) / risk_distance
         stamp_col = next((col for col in ["time", "timestamp", "datetime", "date"] if col in data.columns), None)
         trade_time = str(data.iloc[entry_index][stamp_col]) if stamp_col else str(entry_index)
         trades.append({
             "Entry time": trade_time, "Side": side, "Entry": entry, "Stop": stop,
             "Target": target, "Exit": exit_price, "Exit reason": exit_reason,
+            "Entry spread": entry_spread, "Exit spread": exit_spread,
+            "Spread source": spread_source, "Round-trip cost": round_trip_cost,
             "Net R": net_r, "Bars held": exit_index - entry_index
         })
         i = exit_index + 1
@@ -660,7 +675,7 @@ with tabs[8]:
 with tabs[9]:
     st.header("Historical Backtesting")
     st.write("Strategy: Liquidity sweep → BOS → retest → next-candle-open entry.")
-    st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional time column: time, timestamp, datetime or date.")
+    st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
     backtest_file = st.file_uploader("Upload XAUUSD historical candles (CSV)", type=["csv"], key="backtest_csv")
     bt1, bt2, bt3, bt4 = st.columns(4)
     with bt1:
@@ -696,7 +711,7 @@ with tabs[9]:
                                    file_name="xauusd_backtest_trade_log.csv", mime="text/csv")
         except Exception as e:
             st.error(f"Backtest could not run: {e}")
-    st.warning("Research tool only. This simplified OHLC model assumes stop-first when stop and target are touched in one candle; spread/slippage are approximate. Results are not a guarantee of future performance.")
+    st.warning("Research tool only. If spread_close is present, midpoint-price backtests use half the entry spread plus half the exit spread, plus configured slippage. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
 
 with tabs[10]:
     st.header("Research & Intelligence")
