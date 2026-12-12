@@ -268,7 +268,7 @@ try:
             avg_loss = sum(losses[:rsi_period]) / rsi_period
             rsi_values = [None] * rsi_period
 
-            def calculate_rsi(gain, loss):
+            def calculate_rsi_point(gain, loss):
                 # Guard against zero and extremely small floating-point losses.
                 if loss <= 1e-12:
                     return 100.0 if gain > 1e-12 else 50.0
@@ -277,11 +277,11 @@ try:
                 relative_strength = gain / loss
                 return 100 - (100 / (1 + relative_strength))
 
-            rsi_values.append(calculate_rsi(avg_gain, avg_loss))
+            rsi_values.append(calculate_rsi_point(avg_gain, avg_loss))
             for index in range(rsi_period, len(gains)):
                 avg_gain = ((avg_gain * (rsi_period - 1)) + gains[index]) / rsi_period
                 avg_loss = ((avg_loss * (rsi_period - 1)) + losses[index]) / rsi_period
-                rsi_values.append(calculate_rsi(avg_gain, avg_loss))
+                rsi_values.append(calculate_rsi_point(avg_gain, avg_loss))
 
             gold_fig.add_trace(go.Scatter(
                 x=gold_times,
