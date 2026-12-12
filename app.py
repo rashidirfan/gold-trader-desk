@@ -3,6 +3,32 @@ import streamlit as st
 from datetime import datetime
 import json
 from urllib.request import Request, urlopen
+@st.cache_data(ttl=60)
+def get_gold_spot():
+    url = "https://xaus.com/api/v1/spot?compact=1"
+    request = Request(
+        url,
+        headers={"User-Agent": "GoldTraderDesk/1.0"}
+    )
+
+    with urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    price = data.get("spot_usd_oz")
+    if price is None:
+        price = data.get("xau", {}).get("price")
+
+    if price is None:
+        raise ValueError("Gold price not found in API response")
+
+    state = data.get("data_state", {})
+
+    return (
+        float(price),
+        data.get("updated_at") or state.get("as_of", "Unknown"),
+        state.get("status", "unknown"),
+        state.get("age_seconds")
+    )
 
 st.set_page_config(
     page_title="Gold Trader Desk",
