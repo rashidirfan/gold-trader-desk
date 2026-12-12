@@ -266,42 +266,51 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     times=pd.to_datetime(bars3["_time"],utc=True)
     trades=[]
     last_exit_time=None
-    for j in range(5,len(bars3)-3):
+    # Sweep first; allow MSS/FVG to confirm in a later candle (up to 12 bars).
+    for j in range(5,len(bars3)-20):
         if last_exit_time is not None and times.iloc[j]<=last_exit_time:
             continue
-        bias="UNFILTERED"
-        # Last confirmed 5m swing points (two candles to either side).
         sh=next((k for k in range(j-3,max(1,j-50),-1)
             if k+2<j and h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]),None)
         sl=next((k for k in range(j-3,max(1,j-50),-1)
             if k+2<j and l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]),None)
         if sh is None or sl is None:
             continue
-        side=None
-        swept_low=float(l[sl])
-        swept_high=float(h[sh])
-        # Bullish: sweep confirmed swing low, close above swing high (MSS),
-        # and leave a bullish three-candle FVG.
-        bullish_sweep = (l[j] < swept_low and cl[j] > h[sh]
-                         and l[j] > h[j-2] and cl[j] > o[j])
-        # Bearish: sweep confirmed swing high, close below swing low (MSS),
-        # and leave a bearish three-candle FVG.
-        bearish_sweep = (h[j] > swept_high and cl[j] < l[sl]
-                         and h[j] < l[j-2] and cl[j] < o[j])
-        if bullish_sweep:
-            fvg_bottom,fvg_top=float(h[j-2]),float(l[j])
-            side,stop="LONG",swept_low
-        elif bearish_sweep:
-            fvg_bottom,fvg_top=float(h[j]),float(l[j-2])
-            side,stop="SHORT",swept_high
-        else:
+        swept_low,swept_high=float(l[sl]),float(h[sh])
+        # Detect either side's liquidity raid on this candle.
+        long_sweep = l[j] < swept_low
+        short_sweep = h[j] > swept_high
+        if not long_sweep and not short_sweep:
             continue
-        # FVG midpoint limit entry on first subsequent retest.
+
+        setup=None
+        # After the raid, wait for displacement/MSS and an FVG to form.
+        for q in range(j,len(bars3)-max_hold-1):
+            if q>j+12:
+                break
+            if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
+                setup=("LONG",swept_low,float(h[q-2]),float(l[q]),q)
+                break
+            if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
+                setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
+                break
+            # If the sweep extreme is decisively broken before MSS, invalidate it.
+            if long_sweep and l[q] < swept_low:
+                long_sweep=False
+            if short_sweep and h[q] > swept_high:
+                short_sweep=False
+            if not long_sweep and not short_sweep:
+                break
+        if setup is None:
+            continue
+        side,stop,fvg_bottom,fvg_top,confirm_idx=setup
+        if fvg_top<=fvg_bottom:
+            continue
+        # Enter at the FVG midpoint on its first later retest.
         entry=(fvg_top+fvg_bottom)/2.0
         entry_idx=None
-        for q in range(j+1,min(j+max_hold,len(bars3)-1)):
+        for q in range(confirm_idx+1,min(confirm_idx+max_hold,len(bars3)-1)):
             if l[q]<=fvg_top and h[q]>=fvg_bottom:
-                # If stop is hit before/at retest, invalidate the setup.
                 if (side=="LONG" and l[q]<=stop) or (side=="SHORT" and h[q]>=stop):
                     break
                 entry_idx=q
@@ -339,7 +348,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
             "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
             "Net R":net_r,"Bars held (5m)":xi-entry_idx,
-            "Setup":"5m swing sweep + MSS + FVG retest","EMA filter":"OFF"})
+            "Setup":"5m sweep → MSS → FVG retest","EMA filter":"OFF"})
         last_exit_time=times.iloc[xi]
     result=pd.DataFrame(trades)
     if result.empty:
