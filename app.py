@@ -1,6 +1,8 @@
 
 import streamlit as st
 from datetime import datetime
+import json
+from urllib.request import Request, urlopen
 
 st.set_page_config(
     page_title="Gold Trader Desk",
