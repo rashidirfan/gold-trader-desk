@@ -30,6 +30,17 @@ def get_gold_spot():
         state.get("age_seconds")
     )
 
+@st.cache_data(ttl=10)
+def get_btc_price():
+    url = "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"
+    request = Request(url, headers={"User-Agent": "GoldTraderDesk/1.0"})
+    with urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    price = data.get("price")
+    if price is None:
+        raise ValueError("BTCUSDT price not found in Binance response")
+    return float(price), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
 st.set_page_config(
     page_title="Gold Trader Desk",
     page_icon="🟡",
@@ -39,25 +50,35 @@ st.set_page_config(
 st.title("🟡 Gold Trader Desk")
 st.caption("Professional XAUUSD Analysis Dashboard | Analysis Only")
 @st.fragment(run_every="10s")
-def live_gold_panel():
-    st.subheader("🌍 Public XAU/USD Spot Price")
+def live_market_panel():
+    st.subheader("🌍 Live Market Reference")
 
-    try:
-        spot, updated, status, age = get_gold_spot()
+    gold_col, btc_col = st.columns(2)
 
-        col1, col2, col3 = st.columns(3)
+    with gold_col:
+        st.markdown("**🟡 Gold (XAU/USD)**")
+        try:
+            spot, updated, status, age = get_gold_spot()
+            st.metric("Gold Spot (USD/oz)", f"${spot:,.2f}")
+            st.write(f"Feed status: **{str(status).upper()}**")
+            st.write(f"Price age: {age} seconds" if age is not None else "Price age: Unknown")
+            st.caption(f"Source: XAUS | Updated: {updated}")
+        except Exception as e:
+            st.error(f"Gold feed unavailable: {e}")
 
-        col1.metric("Gold Spot (USD/oz)", f"${spot:,.2f}")
-        col2.metric("Feed Status", str(status).upper())
-        col3.metric("Price Age", f"{age} seconds" if age is not None else "Unknown")
+    with btc_col:
+        st.markdown("**₿ Bitcoin (BTC/USDT)**")
+        try:
+            btc, btc_updated = get_btc_price()
+            st.metric("BTC Reference Price", f"${btc:,.2f}")
+            st.write("Market status: **24/7 reference market**")
+            st.caption(f"Source: Binance public ticker | Checked: {btc_updated}")
+        except Exception as e:
+            st.error(f"BTC feed unavailable: {e}")
 
-        st.caption(f"Source: XAUS | Updated: {updated}")
-        st.caption("Indicative public spot price — not Exness MT5 Bid/Ask. Auto-refresh: 10 seconds.")
+    st.caption("Auto-refresh attempt: every 10 seconds. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
 
-    except Exception as e:
-        st.error(f"Gold price feed unavailable: {e}")
-
-live_gold_panel()
+live_market_panel()
 
 st.sidebar.title("Workspace")
 st.sidebar.write("Instrument: XAUUSD")
