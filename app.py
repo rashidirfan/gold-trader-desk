@@ -38,22 +38,26 @@ st.set_page_config(
 
 st.title("🟡 Gold Trader Desk")
 st.caption("Professional XAUUSD Analysis Dashboard | Analysis Only")
-st.subheader("🌍 Public XAU/USD Spot Price")
+@st.fragment(run_every="10s")
+def live_gold_panel():
+    st.subheader("🌍 Public XAU/USD Spot Price")
 
-try:
-    spot, updated, status, age = get_gold_spot()
+    try:
+        spot, updated, status, age = get_gold_spot()
 
-    col1, col2, col3 = st.columns(3)
+        col1, col2, col3 = st.columns(3)
 
-    col1.metric("Gold Spot (USD/oz)", f"${spot:,.2f}")
-    col2.metric("Feed Status", str(status).upper())
-    col3.metric("Price Age", f"{age} seconds" if age is not None else "Unknown")
+        col1.metric("Gold Spot (USD/oz)", f"${spot:,.2f}")
+        col2.metric("Feed Status", str(status).upper())
+        col3.metric("Price Age", f"{age} seconds" if age is not None else "Unknown")
 
-    st.caption(f"Source: XAUS | Updated: {updated}")
-    st.caption("Indicative public spot price — not Exness MT5 Bid/Ask.")
+        st.caption(f"Source: XAUS | Updated: {updated}")
+        st.caption("Indicative public spot price — not Exness MT5 Bid/Ask. Auto-refresh: 10 seconds.")
 
-except Exception as e:
-    st.error(f"Gold price feed unavailable: {e}")
+    except Exception as e:
+        st.error(f"Gold price feed unavailable: {e}")
+
+live_gold_panel()
 
 st.sidebar.title("Workspace")
 st.sidebar.write("Instrument: XAUUSD")
