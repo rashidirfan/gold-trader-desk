@@ -32,14 +32,19 @@ def get_gold_spot():
 
 @st.cache_data(ttl=10)
 def get_btc_price():
-    url = "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"
+    # Kraken public ticker is used as an alternative to Binance.
+    url = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD"
     request = Request(url, headers={"User-Agent": "GoldTraderDesk/1.0"})
     with urlopen(request, timeout=10) as response:
         data = json.loads(response.read().decode("utf-8"))
-    price = data.get("price")
-    if price is None:
-        raise ValueError("BTCUSDT price not found in Binance response")
-    return float(price), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    if data.get("error"):
+        raise ValueError("; ".join(data["error"]))
+    result = data.get("result", {})
+    ticker = next(iter(result.values()), {})
+    last_trade = ticker.get("c", [])
+    if not last_trade:
+        raise ValueError("BTC/USD price not found in Kraken response")
+    return float(last_trade[0]), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
 
 st.set_page_config(
     page_title="Gold Trader Desk",
@@ -70,9 +75,9 @@ def live_market_panel():
         st.markdown("**₿ Bitcoin (BTC/USDT)**")
         try:
             btc, btc_updated = get_btc_price()
-            st.metric("BTC Reference Price", f"${btc:,.2f}")
+            st.metric("BTC/USD Reference Price", f"${btc:,.2f}")
             st.write("Market status: **24/7 reference market**")
-            st.caption(f"Source: Binance public ticker | Checked: {btc_updated}")
+            st.caption(f"Source: Kraken public ticker | Checked: {btc_updated}")
         except Exception as e:
             st.error(f"BTC feed unavailable: {e}")
 
