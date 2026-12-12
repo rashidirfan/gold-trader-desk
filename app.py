@@ -54,6 +54,60 @@ def get_gold_ohlc(interval, chart_range):
     state = data.get("data_state", {})
     return candles, data.get("interval", interval), state.get("status", "unknown"), state.get("as_of", "Unknown")
 
+def calculate_ema(values, period):
+    if len(values) < period:
+        return []
+    alpha = 2 / (period + 1)
+    current = sum(values[:period]) / period
+    output = [None] * (period - 1) + [current]
+    for value in values[period:]:
+        current = alpha * value + (1 - alpha) * current
+        output.append(current)
+    return output
+
+
+def calculate_rsi(values, period=14):
+    if len(values) <= period:
+        return []
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(change, 0.0) for change in changes]
+    losses = [max(-change, 0.0) for change in changes]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    output = [None] * period
+
+    def rsi_value(gain, loss):
+        if loss == 0:
+            return 100.0 if gain > 0 else 50.0
+        return 100 - (100 / (1 + gain / loss))
+
+    output.append(rsi_value(avg_gain, avg_loss))
+    for index in range(period, len(gains)):
+        avg_gain = ((avg_gain * (period - 1)) + gains[index]) / period
+        avg_loss = ((avg_loss * (period - 1)) + losses[index]) / period
+        output.append(rsi_value(avg_gain, avg_loss))
+    return output
+
+
+def calculate_macd(values):
+    if len(values) < 34:
+        return [], [], []
+    fast = calculate_ema(values, 12)
+    slow = calculate_ema(values, 26)
+    macd = [
+        fast[i] - slow[i] if fast[i] is not None and slow[i] is not None else None
+        for i in range(len(values))
+    ]
+    valid = [value for value in macd if value is not None]
+    signal_valid = calculate_ema(valid, 9)
+    signal = [None] * (len(macd) - len(signal_valid)) + signal_valid
+    histogram = [
+        macd[i] - signal[i] if macd[i] is not None and signal[i] is not None else None
+        for i in range(len(macd))
+    ]
+    return macd, signal, histogram
+
+
 @st.cache_data(ttl=5)
 def get_btc_price():
     # Kraken public ticker is used as an alternative to Binance.
@@ -375,15 +429,49 @@ with tabs[0]:
                          key=f"structure_{tf}")
 
 with tabs[1]:
-    st.header("XAUUSD Market Scanner")
-    st.write("Scanner is not connected to a live market feed yet.")
-    st.text_area("Market observations")
+    st.header("XAUUSD Indicator Scanner")
+    if "gold_candles" in globals() and gold_candles:
+        scan_closes = [item["close"] for item in gold_candles]
+        scan_price = scan_closes[-1]
+        scan_ema = calculate_ema(scan_closes, 233)
+        scan_rsi = calculate_rsi(scan_closes, 14)
+        scan_macd, scan_signal, scan_hist = calculate_macd(scan_closes)
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Latest candle close", f"${scan_price:,.2f}")
+        s2.metric("EMA 233", f"${scan_ema[-1]:,.2f}" if scan_ema and scan_ema[-1] is not None else "Not enough candles")
+        s3.metric("RSI 14", f"{scan_rsi[-1]:.2f}" if scan_rsi and scan_rsi[-1] is not None else "Not enough candles")
+        s4.metric("MACD histogram", f"{scan_hist[-1]:.4f}" if scan_hist and scan_hist[-1] is not None else "Not enough candles")
+        if scan_ema and scan_ema[-1] is not None:
+            trend = "Bullish bias" if scan_price > scan_ema[-1] else "Bearish bias"
+            st.write(f"**EMA 233 trend filter:** {trend}")
+        if scan_rsi and scan_rsi[-1] is not None:
+            rsi_now = scan_rsi[-1]
+            st.write("**RSI condition:** " + ("Overbought reference zone" if rsi_now >= 70 else "Oversold reference zone" if rsi_now <= 30 else "Neutral zone"))
+        if scan_hist and scan_hist[-1] is not None:
+            st.write("**MACD momentum:** " + ("Positive" if scan_hist[-1] > 0 else "Negative" if scan_hist[-1] < 0 else "Flat"))
+        st.caption("Rule-based indicator snapshot only. It is not a trade signal and does not account for spread, news, or higher-timeframe structure.")
+    else:
+        st.warning("Gold candle data is unavailable. Check the Gold chart feed and selected timeframe.")
+    st.text_area("Analyst observations", key="scanner_observations")
 
 with tabs[2]:
-    st.header("Alert Levels")
-    upper = st.number_input("Upper alert", min_value=0.0, value=0.0)
-    lower = st.number_input("Lower alert", min_value=0.0, value=0.0)
-    st.caption("Alert notifications are not configured yet.")
+    st.header("Price Alert Monitor")
+    upper = st.number_input("Upper price alert (USD)", min_value=0.0, value=0.0, step=0.1)
+    lower = st.number_input("Lower price alert (USD)", min_value=0.0, value=0.0, step=0.1)
+    if upper > 0 and lower > 0 and lower >= upper:
+        st.error("Lower alert must be below the upper alert.")
+    elif "gold_candles" in globals() and gold_candles:
+        alert_price = gold_candles[-1]["close"]
+        st.metric("Latest Gold candle close", f"${alert_price:,.2f}")
+        if upper > 0 and alert_price >= upper:
+            st.success(f"Upper level reached: {upper:,.2f}")
+        elif lower > 0 and alert_price <= lower:
+            st.warning(f"Lower level reached: {lower:,.2f}")
+        else:
+            st.info("No configured price level has been reached on the latest candle.")
+    else:
+        st.warning("Gold candle feed unavailable; price alerts cannot be evaluated.")
+    st.caption("In-dashboard condition checks only. Browser push, email and mobile notifications are not configured. Alerts are evaluated when the app reruns.")
 
 with tabs[3]:
     st.header("Entry Conditions")
