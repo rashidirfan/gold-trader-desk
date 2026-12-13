@@ -451,7 +451,7 @@ def run_m5_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             raise ValueError("Backtest start date/time is invalid.")
         bars3=bars3.loc[bars3["_time"]>=cutoff].reset_index(drop=True)
     if len(bars3)<20:
-        raise ValueError("Not enough 3-minute candles for swing and FVG analysis.")
+        raise ValueError("Not enough 5-minute candles for swing and FVG analysis.")
     h,l,cl,o=(bars3[x].to_numpy(float) for x in ["high","low","close","open"])
     spr=bars3["spread_close"].to_numpy(float) if "spread_close" in bars3 else np.full(len(bars3),np.nan)
     times=pd.to_datetime(bars3["_time"],utc=True)
