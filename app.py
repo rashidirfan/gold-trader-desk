@@ -227,7 +227,7 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
 def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
                                            max_hold=160, start_time_utc=None):
-    """5m sweep/MSS/FVG retest; SL beyond sweep wick, configurable R-multiple TP, closed 30m EMA233 filter."""
+    """3m sweep/MSS/FVG retest; SL beyond sweep wick, configurable R-multiple TP, closed 30m EMA233 filter."""
     import numpy as np
     import pandas as pd
     required={"open","high","low","close"}
@@ -253,7 +253,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     agg={"open":"first","high":"max","low":"min","close":"last"}
     if "spread_close" in data.columns:
         agg["spread_close"]="last"
-    bars3=data.resample("5min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    bars3=data.resample("3min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
     # Use only completed 30m candles; their EMA becomes available at candle close.
     bars30=data.resample("30min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
     bars30["_ema30"]=bars30["close"].ewm(span=233,adjust=False,min_periods=233).mean()
@@ -267,12 +267,12 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             raise ValueError("Backtest start date/time is invalid.")
         bars3=bars3.loc[bars3["_time"]>=cutoff].reset_index(drop=True)
     if len(bars3)<20:
-        raise ValueError("Not enough 5-minute candles for swing and FVG analysis.")
+        raise ValueError("Not enough 3-minute candles for swing and FVG analysis.")
     h,l,cl,o=(bars3[x].to_numpy(float) for x in ["high","low","close","open"])
     spr=bars3["spread_close"].to_numpy(float) if "spread_close" in bars3 else np.full(len(bars3),np.nan)
     times=pd.to_datetime(bars3["_time"],utc=True)
     trades=[]
-    diagnostics={"bars_5m":int(len(bars3)),"bars_with_30m_ema":int(bars3["_ema30"].notna().sum()),
+    diagnostics={"bars_3m":int(len(bars3)),"bars_with_30m_ema":int(bars3["_ema30"].notna().sum()),
         "bars_above_30m_ema":int((bars3["close"]>bars3["_ema30"]).sum()),
         "bars_below_30m_ema":int((bars3["close"]<bars3["_ema30"]).sum()),
         "pivot_pairs":0,"sweep_events":0,"mss_fvg_setups":0,
@@ -370,7 +370,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         es,xs=spr[entry_idx],spr[xi]
         if np.isfinite(es) and np.isfinite(xs):
             cost=max(0.0,es)/2+max(0.0,xs)/2
-            source="CSV 5m entry/exit spread"
+            source="CSV 3m entry/exit spread"
         else:
             cost=max(0.0,spread_usd)
             source="Manual fallback"
@@ -380,14 +380,14 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
             "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
             "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
             "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
-            "Net R":net_r,"Bars held (5m)":xi-entry_idx,
+            "Net R":net_r,"Bars held (3m)":xi-entry_idx,
             "30m EMA233":float(bars3["_ema30"].iloc[entry_idx]),
-            "Setup":"5m sweep → MSS → FVG retest","EMA filter":"30m EMA233"})
+            "Setup":"3m sweep → MSS → FVG retest","EMA filter":"30m EMA233"})
         last_exit_time=times.iloc[xi]
     result=pd.DataFrame(trades)
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
-            "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
+            "net_r":0.0,"max_drawdown_r":0.0,"candles_3m":int(len(bars3)),
             "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
@@ -396,7 +396,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     metrics={"trades":int(len(result)),"win_rate":float((result["Net R"]>0).mean()*100),
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
-        "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
+        "max_drawdown_r":float(abs(drawdown.min())),"candles_3m":int(len(bars3)),
         "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
     return result,metrics
 
@@ -878,9 +878,9 @@ with tabs[8]:
 with tabs[9]:
     st.header("Historical Backtesting")
     st.write("Choose a strategy to backtest.")
-    bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
-    if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); default TP is 1:3 and follows the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
+    bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
+    if bt_strategy.startswith("3m:"):
+        st.caption("3m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); default TP is 1:3 and follows the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
@@ -904,7 +904,7 @@ with tabs[9]:
                     backtest_file.seek(0)
                     bt_frame = pd.read_csv(backtest_file, low_memory=False)
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
-                    backtest_fn = run_video_liquidity_rejection_backtest if bt_strategy.startswith("5m:") else run_sweep_bos_retest_backtest
+                    backtest_fn = run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_sweep_bos_retest_backtest
                     bt_trades, bt_metrics = backtest_fn(
                         bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
                         spread_usd=float(bt_spread), slippage_usd=float(bt_slippage),
