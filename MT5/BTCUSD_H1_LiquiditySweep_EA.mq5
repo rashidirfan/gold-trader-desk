@@ -224,8 +224,11 @@ void ManageSetup()
    double ema;
    if(!GetClosedH4EMA(ema)) return;
    double h1Close=iClose(_Symbol,PERIOD_H1,1);
-   if(setupLong && h1Close <= ema) { setupActive=false; return; }
-   if(!setupLong && h1Close >= ema) { setupActive=false; return; }
+   // Keep waiting while the closed-H1 candle is on the wrong side of the last completed H4 EMA.
+   if(setupLong && h1Close <= ema) return;
+   if(!setupLong && h1Close >= ema) return;
+   int setupShift=iBarShift(_Symbol,PERIOD_H1,setupTime,false);
+   if(setupShift < 0 || setupShift >= InpMaxHoldBars) { setupActive=false; return; }
 
    double lots=LotsForRisk(setupEntry,setupSL);
    if(lots <= 0) { setupActive=false; return; }
@@ -269,10 +272,28 @@ void OnDeinit(const int reason)
    if(emaHandle!=INVALID_HANDLE) IndicatorRelease(emaHandle);
 }
 
+void ManageOpenPositionTimeExit()
+{
+   for(int i=PositionsTotal()-1; i>=0; --i)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol || (ulong)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      datetime opened=(datetime)PositionGetInteger(POSITION_TIME);
+      int barsHeld=iBarShift(_Symbol,PERIOD_H1,opened,false);
+      if(barsHeld>=InpMaxHoldBars)
+      {
+         trade.SetExpertMagicNumber(InpMagic);
+         trade.PositionClose(_Symbol);
+      }
+   }
+}
+
 void OnTick()
 {
    if(!MQLInfoInteger(MQL_TESTER)) return;
    if(!IsNewH1Bar()) return;
+   ManageOpenPositionTimeExit();
    DetectNewSetup();
    ManageSetup();
 }
