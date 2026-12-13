@@ -1094,7 +1094,7 @@ with tabs[9]:
                         delimiter = max(delimiters, key=lambda d: first_line.count(d))
                         if first_line.count(delimiter) > 0:
                             bt_frame = pd.read_csv(io.BytesIO(raw_csv), sep=delimiter, engine="python")
-                    bt_frame.columns = [str(col).replace("\\ufeff", "").strip().lower() for col in bt_frame.columns]
+                    bt_frame.columns = [str(col).replace("\\ufeff", "").strip().strip("<>").strip().lower() for col in bt_frame.columns]
                     # Normalize common MT5 date/time header variants.
                     if "date" in bt_frame.columns and "time" in bt_frame.columns:
                         bt_frame["_combined_datetime"] = bt_frame["date"].astype(str).str.strip() + " " + bt_frame["time"].astype(str).str.strip()
