@@ -1082,14 +1082,27 @@ with tabs[9]:
             try:
                 import pandas as pd
                 with st.spinner("Splitting historical data and running train/validation tests..."):
-                    backtest_file.seek(0)
-                    bt_frame = pd.read_csv(backtest_file, sep=None, engine="python")
-                    bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
+                    import io
+                    raw_csv = backtest_file.getvalue()
+                    # MT5 exports may be comma-, semicolon- or tab-delimited.
+                    # Sniffing can mistake a tab-separated header for one column, so
+                    # explicitly retry with the delimiter that occurs most often.
+                    bt_frame = pd.read_csv(io.BytesIO(raw_csv), sep=None, engine="python")
+                    if len(bt_frame.columns) == 1:
+                        first_line = raw_csv.decode("utf-8-sig", errors="replace").splitlines()[0]
+                        delimiters = ["\\t", ";", ","]
+                        delimiter = max(delimiters, key=lambda d: first_line.count(d))
+                        if first_line.count(delimiter) > 0:
+                            bt_frame = pd.read_csv(io.BytesIO(raw_csv), sep=delimiter, engine="python")
+                    bt_frame.columns = [str(col).replace("\\ufeff", "").strip().lower() for col in bt_frame.columns]
+                    # Normalize common MT5 date/time header variants.
                     if "date" in bt_frame.columns and "time" in bt_frame.columns:
                         bt_frame["_combined_datetime"] = bt_frame["date"].astype(str).str.strip() + " " + bt_frame["time"].astype(str).str.strip()
+                    elif "gmt time" in bt_frame.columns:
+                        bt_frame["_combined_datetime"] = bt_frame["gmt time"].astype(str).str.strip()
                     time_col = next((x for x in ["timestamp", "_combined_datetime", "datetime", "time", "date"] if x in bt_frame.columns), None)
                     if time_col is None:
-                        raise ValueError("70/30 split requires a timestamp/time column.")
+                        raise ValueError("Could not identify a time column. Detected CSV columns: " + ", ".join(map(str, bt_frame.columns)))
                     if time_col == "timestamp" and pd.to_numeric(bt_frame[time_col], errors="coerce").notna().mean() > 0.95:
                         bt_frame["_split_time"] = pd.to_datetime(pd.to_numeric(bt_frame[time_col], errors="coerce"), unit="ms", utc=True, errors="coerce")
                     else:
