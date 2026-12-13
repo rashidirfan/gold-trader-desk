@@ -1083,7 +1083,7 @@ with tabs[9]:
                 import pandas as pd
                 with st.spinner("Splitting historical data and running train/validation tests..."):
                     backtest_file.seek(0)
-                    bt_frame = pd.read_csv(backtest_file, sep=None, engine="python", low_memory=False)
+                    bt_frame = pd.read_csv(backtest_file, sep=None, engine="python")
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
                     if "date" in bt_frame.columns and "time" in bt_frame.columns:
                         bt_frame["_combined_datetime"] = bt_frame["date"].astype(str).str.strip() + " " + bt_frame["time"].astype(str).str.strip()
