@@ -1057,7 +1057,7 @@ with tabs[8]:
 with tabs[9]:
     st.header("Historical Backtesting")
     st.write("Choose a strategy to backtest.")
-    bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
+    bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("3m:"):
         st.caption("3m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick; default TP is 1:3. Direction filter: last CLOSED 30m EMA233.")
     elif bt_strategy.startswith("5m:"):
