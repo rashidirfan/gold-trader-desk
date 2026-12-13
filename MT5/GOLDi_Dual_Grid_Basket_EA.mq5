@@ -4,20 +4,22 @@
 //| Strategy Tester only. Designed for XM symbol GOLD.i#.            |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.00"
+#property version   "1.10"
 #property description "Dual-sided Buy Stop/Sell Stop grid; increasing lots within cycle; basket target; auto reseed."
 
 #include <Trade/Trade.mqh>
 CTrade trade;
 
 input double InpBaseLot              = 0.01;    // First grid level lot
-input double InpLotMultiplier        = 1.50;    // Lot progression per level (e.g. 1.5)
-input int    InpGridLevelsPerSide    = 4;       // Buy Stop levels AND Sell Stop levels
+input double InpLotMultiplier        = 1.00;    // Fixed lot progression for lower exposure    // Lot progression per level (e.g. 1.5)
+input int    InpGridLevelsPerSide    = 2;       // Fewer levels per side       // Buy Stop levels AND Sell Stop levels
 input int    InpGridSpacingPoints    = 300;     // Fixed distance between levels, in symbol points
-input double InpBasketProfitTarget   = 10.00;   // Close entire cycle at this net profit (account currency)
-input double InpMaxBasketLoss        = 30.00;   // Emergency close at this net loss; 0 disables
-input double InpMaxEquityDDPercent   = 10.0;    // Tester equity drawdown stop from cycle start; 0 disables
+input double InpBasketProfitTarget   = 5.00;   // Close entire cycle at this net profit (account currency)
+input double InpMaxBasketLoss        = 5.00;   // Emergency close at this net loss; 0 disables
+input double InpMaxEquityDDPercent   = 1.0;    // Tester equity drawdown stop from cycle start; 0 disables
 input int    InpMaxSpreadPoints      = 100;     // Maximum spread to seed a new grid; 0 disables
+input double InpMaxTotalLots         = 0.04;    // Maximum planned lots across both grid sides
+input int    InpPauseAfterLossMinutes = 60;      // Pause after basket loss / equity stop
 input ulong  InpMagic                = 14122026;
 input int    InpDeviationPoints      = 50;
 input bool   InpUseM3Chart           = true;    // Require M3 chart in Strategy Tester
@@ -25,6 +27,8 @@ input bool   InpUseM3Chart           = true;    // Require M3 chart in Strategy 
 datetime cycleStart = 0;
 double cycleStartEquity = 0.0;
 bool closingCycle = false;
+datetime pauseUntil = 0;
+bool pauseAfterClose = false;
 
 string CycleStartKey()
 {
@@ -98,8 +102,7 @@ double GetCycleNetProfit()
          if(deal==0) continue;
          if(HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol ||
             (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
-         ENUM_DEAL_TYPE type=(ENUM_DEAL_TYPE)HistoryDealGetInteger(deal,DEAL_TYPE);
-         if(type!=DEAL_TYPE_BUY && type!=DEAL_TYPE_SELL) continue;
+         // Include all matching deal charges, including commission-only deal records.
          net+=HistoryDealGetDouble(deal,DEAL_PROFIT)
              +HistoryDealGetDouble(deal,DEAL_SWAP)
              +HistoryDealGetDouble(deal,DEAL_COMMISSION);
@@ -160,6 +163,20 @@ bool PlaceGrid()
 
    int stopsLevel=(int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL);
    double firstDistance=MathMax((double)InpGridSpacingPoints,(double)stopsLevel+2.0)*_Point;
+   double plannedLots=0.0;
+   for(int level=1;level<=InpGridLevelsPerSide;level++)
+   {
+      double plannedLot=NormalizeVolume(InpBaseLot*MathPow(InpLotMultiplier,level-1));
+      if(plannedLot<=0.0) return false;
+      plannedLots += plannedLot*2.0;
+   }
+   if(InpMaxTotalLots>0.0 && plannedLots>InpMaxTotalLots+1e-8)
+   {
+      Print("Grid not placed: planned total lots ",DoubleToString(plannedLots,3),
+            " exceeds InpMaxTotalLots ",DoubleToString(InpMaxTotalLots,3));
+      return false;
+   }
+
    bool allOK=true;
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviationPoints);
@@ -244,6 +261,7 @@ void CheckBasket()
       if(hitTarget) Print("Basket profit target reached: ",DoubleToString(basket,2));
       if(hitLoss) Print("Maximum basket loss reached: ",DoubleToString(basket,2));
       if(hitEquityDD) Print("Maximum cycle equity drawdown reached.");
+      if(hitLoss || hitEquityDD) pauseAfterClose=true;
       CloseAndDeleteCycle();
    }
 }
@@ -255,6 +273,9 @@ void ManageCycle()
       if(CountOurPositions()==0 && CountOurPending()==0)
       {
          closingCycle=false;
+         if(pauseAfterClose && InpPauseAfterLossMinutes>0)
+            pauseUntil=TimeCurrent()+InpPauseAfterLossMinutes*60;
+         pauseAfterClose=false;
          cycleStart=TimeCurrent();
          cycleStartEquity=AccountInfoDouble(ACCOUNT_EQUITY);
          SaveCycleState();
@@ -265,6 +286,9 @@ void ManageCycle()
 
    CheckBasket();
    if(closingCycle) return;
+
+   // After a loss stop, wait before starting another cycle.
+   if(pauseUntil>TimeCurrent()) return;
 
    // Start a grid only when this EA has no open positions and no pending orders.
    if(CountOurPositions()==0 && CountOurPending()==0)
@@ -290,7 +314,8 @@ int OnInit()
    }
    if(InpGridLevelsPerSide<1 || InpGridSpacingPoints<1 ||
       InpBaseLot<=0 || InpLotMultiplier<1.0 ||
-      InpBasketProfitTarget<=0)
+      InpBasketProfitTarget<=0 || InpMaxTotalLots<0.0 ||
+      InpPauseAfterLossMinutes<0)
       return INIT_PARAMETERS_INCORRECT;
 
    trade.SetExpertMagicNumber(InpMagic);
