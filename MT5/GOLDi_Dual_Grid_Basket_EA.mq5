@@ -4,7 +4,7 @@
 //| Strategy Tester only. Designed for XM symbol GOLD.i#; capped fixed-lot risk controls.            |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.20"
+#property version   "1.30"
 #property description "Dual-sided fixed-lot grid; capped exposure; basket and daily loss controls."
 
 #include <Trade/Trade.mqh>
@@ -24,6 +24,9 @@ input double InpDailyLossLimit        = 10.00;    // Stop new cycles for the day
 input ulong  InpMagic                = 14122026;
 input int    InpDeviationPoints      = 50;
 input bool   InpUseM3Chart           = true;    // Require M3 chart in Strategy Tester
+input ENUM_TIMEFRAMES InpBiasTimeframe = PERIOD_H1; // Higher-timeframe market bias
+input int    InpBiasEMAPeriod         = 233;         // EMA period for bias
+input bool   InpCloseLosingCounterBias = true;       // Close losing positions against confirmed bias
 
 datetime cycleStart = 0;
 double cycleStartEquity = 0.0;
@@ -31,6 +34,7 @@ bool closingCycle = false;
 datetime pauseUntil = 0;
 bool pauseAfterClose = false;
 bool dailyStopTriggered = false;
+int biasEmaHandle = INVALID_HANDLE;
 
 string CycleStartKey()
 {
@@ -244,6 +248,55 @@ bool PlaceGrid()
    return allOK;
 }
 
+// Returns +1 for bullish, -1 for bearish, 0 when data is unavailable.
+int GetConfirmedMarketBias()
+{
+   if(biasEmaHandle==INVALID_HANDLE) return 0;
+   double ema[1];
+   MqlRates rates[1];
+   ArraySetAsSeries(rates,true);
+   if(CopyBuffer(biasEmaHandle,0,1,1,ema)!=1) return 0;
+   if(CopyRates(_Symbol,InpBiasTimeframe,1,1,rates)!=1) return 0;
+   if(rates[0].close>ema[0]) return 1;
+   if(rates[0].close<ema[0]) return -1;
+   return 0;
+}
+
+// In bullish bias, close losing SELL positions; in bearish bias, close losing BUY positions.
+// Profitable counter-bias positions are deliberately left open; both pending grids remain active.
+void CloseLosingCounterBiasPositions()
+{
+   if(!InpCloseLosingCounterBias) return;
+   int bias=GetConfirmedMarketBias();
+   if(bias==0) return;
+
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(InpDeviationPoints);
+
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || !IsOurPositionSelected()) continue;
+
+      ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double net=PositionGetDouble(POSITION_PROFIT)
+                +PositionGetDouble(POSITION_SWAP);
+
+      bool againstBias=((bias>0 && type==POSITION_TYPE_SELL) ||
+                        (bias<0 && type==POSITION_TYPE_BUY));
+      if(againstBias && net<0.0)
+      {
+         if(trade.PositionClose(ticket))
+            Print("Closed losing counter-bias position #",ticket,
+                  ". Bias=",bias>0?"BULLISH":"BEARISH",
+                  ", floating net=",DoubleToString(net,2));
+         else
+            Print("Counter-bias close failed #",ticket,": ",
+                  trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
+      }
+   }
+}
+
 void CloseAndDeleteCycle()
 {
    closingCycle=true;
@@ -328,6 +381,7 @@ void ManageCycle()
       return;
    }
 
+   CloseLosingCounterBiasPositions();
    CheckBasket();
    if(closingCycle) return;
 
@@ -359,8 +413,16 @@ int OnInit()
    if(InpGridLevelsPerSide<1 || InpGridSpacingPoints<1 ||
       InpBaseLot<=0 || InpLotMultiplier<1.0 ||
       InpBasketProfitTarget<=0 || InpMaxTotalLots<0.0 ||
-      InpPauseAfterLossMinutes<0 || InpDailyLossLimit<0)
+      InpPauseAfterLossMinutes<0 || InpDailyLossLimit<0 ||
+      InpBiasEMAPeriod<2)
       return INIT_PARAMETERS_INCORRECT;
+
+   biasEmaHandle=iMA(_Symbol,InpBiasTimeframe,InpBiasEMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+   if(biasEmaHandle==INVALID_HANDLE)
+   {
+      Print("Failed to create bias EMA indicator handle.");
+      return INIT_FAILED;
+   }
 
    trade.SetExpertMagicNumber(InpMagic);
    LoadOrStartCycle();
@@ -372,6 +434,8 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    SaveCycleState();
+   if(biasEmaHandle!=INVALID_HANDLE)
+      IndicatorRelease(biasEmaHandle);
 }
 
 void OnTick()
