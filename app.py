@@ -880,7 +880,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); TP uses the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); default TP is 1:3 and follows the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
@@ -889,7 +889,7 @@ with tabs[9]:
     with bt1:
         bt_lookback = st.number_input("Sweep lookback", min_value=3, max_value=100, value=10, step=1)
     with bt2:
-        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=2.0, step=0.5)
+        bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=3.0, step=0.5)
     with bt3:
         bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
