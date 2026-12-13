@@ -897,51 +897,85 @@ with tabs[9]:
     bt_start_utc = st.text_input("Backtest start (UTC)", value="", help="Leave blank (default) to test the FULL uploaded CSV. Enter a UTC timestamp only if you intentionally want a partial-period test.")
     if backtest_file is not None:
         st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
-        if st.button("Run Backtest", type="primary", key="run_xau_backtest"):
+        if st.button("Run 70/30 Train-Validation", type="primary", key="run_xau_backtest"):
             try:
                 import pandas as pd
-                with st.spinner("Reading historical candles and running the selected strategy..."):
+                with st.spinner("Splitting historical data and running train/validation tests..."):
                     backtest_file.seek(0)
                     bt_frame = pd.read_csv(backtest_file, low_memory=False)
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
+                    time_col = next((x for x in ["timestamp", "time", "datetime", "date"] if x in bt_frame.columns), None)
+                    if time_col is None:
+                        raise ValueError("70/30 split requires a timestamp/time column.")
+                    if time_col == "timestamp" and pd.to_numeric(bt_frame[time_col], errors="coerce").notna().mean() > 0.95:
+                        bt_frame["_split_time"] = pd.to_datetime(pd.to_numeric(bt_frame[time_col], errors="coerce"), unit="ms", utc=True, errors="coerce")
+                    else:
+                        bt_frame["_split_time"] = pd.to_datetime(bt_frame[time_col], utc=True, errors="coerce")
+                    bt_frame = bt_frame.dropna(subset=["_split_time"]).sort_values("_split_time").drop_duplicates("_split_time").reset_index(drop=True)
+                    if bt_start_utc.strip():
+                        cutoff = pd.to_datetime(bt_start_utc.strip(), utc=True, errors="coerce")
+                        if pd.isna(cutoff):
+                            raise ValueError("Backtest start date/time is invalid.")
+                        bt_frame = bt_frame.loc[bt_frame["_split_time"] >= cutoff].reset_index(drop=True)
+                    if len(bt_frame) < 100:
+                        raise ValueError("Not enough timestamped candles for a 70/30 split.")
+                    split_idx = int(len(bt_frame) * 0.70)
+                    split_time = bt_frame["_split_time"].iloc[split_idx]
+                    train_frame = bt_frame.iloc[:split_idx].drop(columns=["_split_time"])
+                    # Include seven days of pre-validation candles to warm up the 30m EMA233.
+                    warmup_time = split_time - pd.Timedelta(days=7)
+                    validation_context = bt_frame.loc[bt_frame["_split_time"] >= warmup_time].drop(columns=["_split_time"])
                     backtest_fn = run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_sweep_bos_retest_backtest
-                    bt_trades, bt_metrics = backtest_fn(
-                        bt_frame, lookback=int(bt_lookback), reward_risk=float(bt_rr),
-                        spread_usd=float(bt_spread), slippage_usd=float(bt_slippage),
-                        start_time_utc=bt_start_utc.strip() or None
+                    common = dict(lookback=int(bt_lookback), reward_risk=float(bt_rr),
+                                  spread_usd=float(bt_spread), slippage_usd=float(bt_slippage))
+                    train_trades, train_metrics = backtest_fn(train_frame, **common)
+                    validation_trades, validation_metrics = backtest_fn(
+                        validation_context, start_time_utc=split_time.isoformat(), **common
                     )
-                    st.session_state["xau_bt_trades"] = bt_trades
-                    st.session_state["xau_bt_metrics"] = bt_metrics
+                    if not train_trades.empty:
+                        train_trades.insert(0, "Period", "Train (70%)")
+                    if not validation_trades.empty:
+                        validation_trades.insert(0, "Period", "Validation (30%)")
+                    all_trades = pd.concat([train_trades, validation_trades], ignore_index=True)
+                    st.session_state["xau_bt_split"] = {
+                        "train_metrics": train_metrics, "validation_metrics": validation_metrics,
+                        "trades": all_trades, "train_rows": len(train_frame),
+                        "validation_rows": len(bt_frame) - split_idx, "split_time": split_time.isoformat()
+                    }
                     st.session_state["xau_bt_filename"] = backtest_file.name
                     st.session_state["xau_bt_settings"] = {
                         "strategy": bt_strategy, "lookback": int(bt_lookback), "rr": float(bt_rr),
-                        "slippage": float(bt_slippage), "start_utc": bt_start_utc.strip() or "Full dataset"
+                        "slippage": float(bt_slippage), "split": "70/30 chronological",
+                        "validation_start_utc": split_time.isoformat()
                     }
             except Exception as e:
                 st.error(f"Backtest could not run: {e}")
-        if "xau_bt_metrics" in st.session_state:
-            bt_metrics = st.session_state["xau_bt_metrics"]
-            bt_trades = st.session_state["xau_bt_trades"]
+        if "xau_bt_split" in st.session_state:
+            split_result = st.session_state["xau_bt_split"]
             st.caption(f"Last run: {st.session_state.get('xau_bt_filename', 'CSV')} | Settings: {st.session_state.get('xau_bt_settings', {})}")
-            if bt_metrics["trades"] == 0:
-                st.warning("No qualifying trades found with these rules and this dataset.")
-                st.write("Setup diagnostics (where candidates are being filtered):")
-                st.json(bt_metrics.get("diagnostics", {}))
-            else:
-                st.metric("Valid candles processed", len(bt_frame))
+            st.write(f"Chronological split: 70% training ({split_result['train_rows']:,} source candles) / 30% validation ({split_result['validation_rows']:,} source candles).")
+            st.caption(f"Validation trading begins: {split_result['split_time']}")
+            for period_name, metric_key in [("Training — first 70%", "train_metrics"), ("Validation — final 30% (unseen)", "validation_metrics")]:
+                metrics = split_result[metric_key]
+                st.subheader(period_name)
+                if metrics["trades"] == 0:
+                    st.warning("No qualifying trades in this period.")
+                    st.json(metrics.get("diagnostics", {}))
+                    continue
                 m1, m2, m3, m4, m5 = st.columns(5)
-                m1.metric("Trades", bt_metrics["trades"])
-                m2.metric("Win rate", f'{bt_metrics["win_rate"]:.1f}%')
-                pf = "∞" if bt_metrics["profit_factor"] == float("inf") else f'{bt_metrics["profit_factor"]:.2f}'
+                m1.metric("Trades", metrics["trades"])
+                m2.metric("Win rate", f'{metrics["win_rate"]:.1f}%')
+                pf = "∞" if metrics["profit_factor"] == float("inf") else f'{metrics["profit_factor"]:.2f}'
                 m3.metric("Profit factor", pf)
-                m4.metric("Expectancy", f'{bt_metrics["expectancy"]:.3f} R')
-                m5.metric("Net result", f'{bt_metrics["net_r"]:.2f} R')
-                st.metric("Maximum drawdown", f'{bt_metrics["max_drawdown_r"]:.2f} R')
-                st.dataframe(bt_trades, use_container_width=True, hide_index=True)
-                st.download_button("Download trade log CSV", bt_trades.to_csv(index=False).encode("utf-8"),
-                                   file_name="xauusd_backtest_trade_log.csv", mime="text/csv")
+                m4.metric("Expectancy", f'{metrics["expectancy"]:.3f} R')
+                m5.metric("Net result", f'{metrics["net_r"]:.2f} R')
+                st.metric("Maximum drawdown", f'{metrics["max_drawdown_r"]:.2f} R')
+            if not split_result["trades"].empty:
+                st.dataframe(split_result["trades"], use_container_width=True, hide_index=True)
+                st.download_button("Download train + validation trade log CSV", split_result["trades"].to_csv(index=False).encode("utf-8"),
+                                   file_name="xauusd_train_validation_trade_log.csv", mime="text/csv")
         else:
-            st.caption("Upload complete. Press Run Backtest when ready.")
+            st.caption("Upload complete. Press Run 70/30 Train-Validation when ready.")
     st.warning("Research tool only. If spread_close is present, midpoint-price backtests use half the entry spread plus half the exit spread, plus configured slippage. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
 
 with tabs[10]:
