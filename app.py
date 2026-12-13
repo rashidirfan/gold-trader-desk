@@ -234,9 +234,13 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if not required.issubset(frame.columns):
         raise ValueError("CSV must contain open, high, low and close columns.")
     data=frame.copy()
-    for col in ["open","high","low","close","spread_close"]:
+    for col in ["open","high","low","close","spread_close","spread"]:
         if col in data.columns:
             data[col]=pd.to_numeric(data[col],errors="coerce")
+    # MT5 CSV spread is quoted in broker points. Convert only when the user
+    # supplies the verified SYMBOL_POINT value; never guess BTCUSD# digits.
+    if "spread_close" not in data.columns and "spread" in data.columns and float(mt5_point_size)>0:
+        data["spread_close"]=data["spread"].clip(lower=0)*float(mt5_point_size)
     data=data.dropna(subset=list(required))
     time_col=next((x for x in ["timestamp","time","datetime","date"] if x in data.columns),None)
     if time_col is None:
@@ -404,7 +408,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
 
 def run_m5_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
-                                           max_hold=160, start_time_utc=None):
+                                           mt5_point_size=0.0, max_hold=160, start_time_utc=None):
     """5m sweep/MSS/FVG retest; SL beyond sweep wick, configurable R-multiple TP, closed 30m EMA233 filter."""
     import numpy as np
     import pandas as pd
@@ -1072,9 +1076,18 @@ with tabs[9]:
     with bt2:
         bt_rr = st.number_input("Target R multiple", min_value=0.5, max_value=10.0, value=3.0, step=0.5)
     with bt3:
-        bt_spread = st.number_input("Spread cost (USD/oz)", min_value=0.0, value=0.30, step=0.05)
+        bt_spread = st.number_input("Fallback round-trip spread cost (price units)", min_value=0.0, value=0.30, step=0.05)
     with bt4:
-        bt_slippage = st.number_input("Slippage per side (USD/oz)", min_value=0.0, value=0.10, step=0.05)
+        bt_slippage = st.number_input("Slippage per side (price units)", min_value=0.0, value=0.10, step=0.05)
+    bt_mt5_point_size = 0.0
+    if bt_strategy.startswith("5m:"):
+        bt_mt5_point_size = st.number_input(
+            "MT5 SYMBOL_POINT (price units per point)", min_value=0.0, value=0.0,
+            format="%.8f", help="Enter the exact Point value shown in Exness MT5 BTCUSD# Specification. Example only: if Point is 0.01, enter 0.01. Do not guess."
+        )
+        if bt_mt5_point_size <= 0:
+            st.info("MT5 spread column will NOT be converted yet. Backtest will use the fallback spread cost above. Enter the verified BTCUSD# SYMBOL_POINT to apply historical MT5 spread.")
+
     bt_start_utc = st.text_input("Backtest start (UTC)", value="", help="Leave blank (default) to test the FULL uploaded CSV. Enter a UTC timestamp only if you intentionally want a partial-period test.")
     if backtest_file is not None:
         st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
@@ -1124,6 +1137,8 @@ with tabs[9]:
                     backtest_fn = (run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_m5_liquidity_rejection_backtest if bt_strategy.startswith("5m:") else run_sweep_bos_retest_backtest)
                     common = dict(lookback=int(bt_lookback), reward_risk=float(bt_rr),
                                   spread_usd=float(bt_spread), slippage_usd=float(bt_slippage))
+                    if bt_strategy.startswith("5m:"):
+                        common["mt5_point_size"] = float(bt_mt5_point_size)
                     train_trades, train_metrics = backtest_fn(train_frame, **common)
                     validation_trades, validation_metrics = backtest_fn(
                         validation_context, start_time_utc=split_time.isoformat(), **common
@@ -1172,7 +1187,7 @@ with tabs[9]:
                                    file_name="xauusd_train_validation_trade_log.csv", mime="text/csv")
         else:
             st.caption("Upload complete. Press Run 70/30 Train-Validation when ready.")
-    st.warning("Research tool only. If spread_close is present, midpoint-price backtests use half the entry spread plus half the exit spread, plus configured slippage. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
+    st.warning("Research tool only. When MT5 SYMBOL_POINT is supplied, the raw MT5 spread column is converted from broker points into price units and entry/exit half-spreads are applied. Otherwise the configured fallback spread is used. Slippage is applied per side. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
 
 with tabs[10]:
     st.header("Research & Intelligence")
