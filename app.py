@@ -1244,11 +1244,13 @@ with tabs[8]:
 with tabs[9]:
     st.header("Historical Backtesting")
     st.write("Choose a strategy to backtest.")
-    bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
+    bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "5m: Sweep + MSS + FVG Retest", "1h: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("3m:"):
         st.caption("3m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick; default TP is 1:3. Direction filter: last CLOSED 30m EMA233.")
     elif bt_strategy.startswith("5m:"):
         st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick; default TP is 1:3. Direction filter: last CLOSED 30m EMA233. Use M5 candles or M1 data resampled to M5.")
+    elif bt_strategy.startswith("1h:"):
+        st.caption("H1 sweep → MSS → FVG midpoint retest. SL at actual sweep wick; default TP 1:3. Direction filter: last CLOSED 4H EMA233. Upload Exness M5/M1 data; it will be resampled to H1.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
@@ -1263,7 +1265,7 @@ with tabs[9]:
     with bt4:
         bt_slippage = st.number_input("Slippage per side (price units)", min_value=0.0, value=0.10, step=0.05)
     bt_mt5_point_size = 0.0
-    if bt_strategy.startswith("5m:"):
+    if bt_strategy.startswith(("5m:", "1h:")):
         bt_mt5_point_size = st.number_input(
             "MT5 SYMBOL_POINT (price units per point)", min_value=0.0, value=0.0,
             format="%.8f", help="Enter the exact Point value shown in Exness MT5 BTCUSD# Specification. Example only: if Point is 0.01, enter 0.01. Do not guess."
@@ -1315,12 +1317,13 @@ with tabs[9]:
                     split_time = bt_frame["_split_time"].iloc[split_idx]
                     train_frame = bt_frame.iloc[:split_idx].drop(columns=["_split_time"])
                     # Include seven days of pre-validation candles to warm up the 30m EMA233.
-                    warmup_time = split_time - pd.Timedelta(days=7)
+                    warmup_days = 45 if bt_strategy.startswith("1h:") else 7
+                    warmup_time = split_time - pd.Timedelta(days=warmup_days)
                     validation_context = bt_frame.loc[bt_frame["_split_time"] >= warmup_time].drop(columns=["_split_time"])
-                    backtest_fn = (run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_m5_liquidity_rejection_backtest if bt_strategy.startswith("5m:") else run_sweep_bos_retest_backtest)
+                    backtest_fn = (run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_m5_liquidity_rejection_backtest if bt_strategy.startswith("5m:") else run_h1_liquidity_rejection_backtest if bt_strategy.startswith("1h:") else run_sweep_bos_retest_backtest)
                     common = dict(lookback=int(bt_lookback), reward_risk=float(bt_rr),
                                   spread_usd=float(bt_spread), slippage_usd=float(bt_slippage))
-                    if bt_strategy.startswith("5m:"):
+                    if bt_strategy.startswith(("5m:", "1h:")):
                         common["mt5_point_size"] = float(bt_mt5_point_size)
                     train_trades, train_metrics = backtest_fn(train_frame, **common)
                     validation_trades, validation_metrics = backtest_fn(
@@ -1370,7 +1373,7 @@ with tabs[9]:
                                    file_name="xauusd_train_validation_trade_log.csv", mime="text/csv")
         else:
             st.caption("Upload complete. Press Run 70/30 Train-Validation when ready.")
-    st.warning("Research tool only. When MT5 SYMBOL_POINT is supplied, the raw MT5 spread column is converted from broker points into price units and entry/exit half-spreads are applied. Otherwise the configured fallback spread is used. Slippage is applied per side. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
+    st.warning("Research tool only. H1 mode resamples uploaded lower-timeframe OHLC data to H1 and uses the last completed 4H EMA233. When MT5 SYMBOL_POINT is supplied, raw MT5 spread points are converted into price units; otherwise the configured fallback spread is used. Slippage is applied per side. The model assumes stop-first when stop and target are touched in one candle. It is not an exact Exness execution simulation.")
 
 with tabs[10]:
     st.header("Research & Intelligence")
