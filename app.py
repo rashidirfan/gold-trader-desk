@@ -401,6 +401,185 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     return result,metrics
 
 
+
+def run_m5_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
+                                           spread_usd=0.30, slippage_usd=0.10,
+                                           max_hold=160, start_time_utc=None):
+    """5m sweep/MSS/FVG retest; SL beyond sweep wick, configurable R-multiple TP, closed 30m EMA233 filter."""
+    import numpy as np
+    import pandas as pd
+    required={"open","high","low","close"}
+    if not required.issubset(frame.columns):
+        raise ValueError("CSV must contain open, high, low and close columns.")
+    data=frame.copy()
+    if "date" in data.columns and "time" in data.columns:
+        data["_combined_datetime"]=data["date"].astype(str).str.strip()+" "+data["time"].astype(str).str.strip()
+    for col in ["open","high","low","close","spread_close"]:
+        if col in data.columns:
+            data[col]=pd.to_numeric(data[col],errors="coerce")
+    data=data.dropna(subset=list(required))
+    time_col=next((x for x in ["timestamp","_combined_datetime","datetime","time","date"] if x in data.columns),None)
+    if time_col is None:
+        raise ValueError("This strategy requires a timestamp/time column.")
+    raw_ts=pd.to_numeric(data[time_col],errors="coerce") if time_col=="timestamp" else None
+    if raw_ts is not None and raw_ts.notna().mean()>0.95:
+        data["_time"]=pd.to_datetime(raw_ts,unit="ms",utc=True,errors="coerce")
+    else:
+        data["_time"]=pd.to_datetime(data[time_col],utc=True,errors="coerce")
+    data=data.dropna(subset=["_time"]).sort_values("_time").drop_duplicates("_time")
+    if data.empty:
+        raise ValueError("No valid timestamped candles found.")
+    data=data.set_index("_time")
+    agg={"open":"first","high":"max","low":"min","close":"last"}
+    if "spread_close" in data.columns:
+        agg["spread_close"]="last"
+    bars3=data.resample("5min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    # Use only completed 30m candles; their EMA becomes available at candle close.
+    bars30=data.resample("30min",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
+    bars30["_ema30"]=bars30["close"].ewm(span=233,adjust=False,min_periods=233).mean()
+    bars30["_available_at"]=bars30["_time"]+pd.Timedelta(minutes=30)
+    bars3=pd.merge_asof(bars3.sort_values("_time"),
+        bars30[["_available_at","_ema30"]].sort_values("_available_at"),
+        left_on="_time",right_on="_available_at",direction="backward")
+    if start_time_utc:
+        cutoff=pd.to_datetime(start_time_utc,utc=True,errors="coerce")
+        if pd.isna(cutoff):
+            raise ValueError("Backtest start date/time is invalid.")
+        bars3=bars3.loc[bars3["_time"]>=cutoff].reset_index(drop=True)
+    if len(bars3)<20:
+        raise ValueError("Not enough 3-minute candles for swing and FVG analysis.")
+    h,l,cl,o=(bars3[x].to_numpy(float) for x in ["high","low","close","open"])
+    spr=bars3["spread_close"].to_numpy(float) if "spread_close" in bars3 else np.full(len(bars3),np.nan)
+    times=pd.to_datetime(bars3["_time"],utc=True)
+    trades=[]
+    diagnostics={"bars_5m":int(len(bars3)),"bars_with_30m_ema":int(bars3["_ema30"].notna().sum()),
+        "bars_above_30m_ema":int((bars3["close"]>bars3["_ema30"]).sum()),
+        "bars_below_30m_ema":int((bars3["close"]<bars3["_ema30"]).sum()),
+        "pivot_pairs":0,"sweep_events":0,"mss_fvg_setups":0,
+        "ema_direction_pass":0,"fvg_retests":0,"entries":0,
+        "invalidated_before_mss":0,"no_retest_or_ema_reject":0}
+    last_exit_time=None
+    # Sweep first; allow MSS/FVG to confirm in a later bar (up to 12 bars).
+    for j in range(5,len(bars3)-20):
+        if last_exit_time is not None and times.iloc[j]<=last_exit_time:
+            continue
+        sh=next((k for k in range(j-3,max(1,j-50),-1)
+            if k+2<j and h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]),None)
+        sl=next((k for k in range(j-3,max(1,j-50),-1)
+            if k+2<j and l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]),None)
+        if sh is None or sl is None:
+            continue
+        diagnostics["pivot_pairs"]+=1
+        swept_low,swept_high=float(l[sl]),float(h[sh])
+        # Detect either side's liquidity raid on this candle.
+        long_sweep = l[j] < swept_low
+        short_sweep = h[j] > swept_high
+        if not long_sweep and not short_sweep:
+            continue
+        diagnostics["sweep_events"]+=1
+
+        setup=None
+        # After the raid, wait for displacement/MSS and an FVG to form.
+        # MSS/FVG must form AFTER the sweep candle. Never evaluate the raid
+        # candle itself as a new MSS or as a post-sweep invalidation.
+        for q in range(j+1,min(j+13,len(bars3)-max_hold-1)):
+            if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
+                setup=("LONG",float(l[j]),float(h[q-2]),float(l[q]),q)
+                break
+            if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
+                setup=("SHORT",float(h[j]),float(h[q]),float(l[q-2]),q)
+                break
+            # Only a later candle that takes the swept extreme invalidates the setup.
+            if long_sweep and l[q] < swept_low:
+                long_sweep=False
+            if short_sweep and h[q] > swept_high:
+                short_sweep=False
+            if not long_sweep and not short_sweep:
+                diagnostics["invalidated_before_mss"]+=1
+                break
+        if setup is None:
+            continue
+        diagnostics["mss_fvg_setups"]+=1
+        side,stop,fvg_bottom,fvg_top,confirm_idx=setup
+        if fvg_top<=fvg_bottom:
+            continue
+        # Enter at the FVG midpoint on its first later retest.
+        entry=(fvg_top+fvg_bottom)/2.0
+        entry_idx=None
+        ema_pass_seen=False
+        retest_seen=False
+        for q in range(confirm_idx+1,min(confirm_idx+max_hold,len(bars3)-1)):
+            ema30=bars3["_ema30"].iloc[q]
+            if not np.isfinite(ema30):
+                continue
+            if side=="LONG" and cl[q]<=ema30:
+                continue
+            if side=="SHORT" and cl[q]>=ema30:
+                continue
+            ema_pass_seen=True
+            if l[q]<=fvg_top and h[q]>=fvg_bottom:
+                retest_seen=True
+                diagnostics["fvg_retests"]+=1
+                if (side=="LONG" and l[q]<=stop) or (side=="SHORT" and h[q]>=stop):
+                    break
+                entry_idx=q
+                break
+            if (side=="LONG" and l[q]<=stop) or (side=="SHORT" and h[q]>=stop):
+                break
+        if ema_pass_seen:
+            diagnostics["ema_direction_pass"]+=1
+        if entry_idx is None:
+            diagnostics["no_retest_or_ema_reject"]+=1
+            continue
+        diagnostics["entries"]+=1
+        risk=entry-stop if side=="LONG" else stop-entry
+        if risk<=0:
+            continue
+        target=entry+float(reward_risk)*risk if side=="LONG" else entry-float(reward_risk)*risk
+        xi=min(entry_idx+max_hold,len(bars3)-1)
+        exit_price,reason=float(cl[xi]),"TIME"
+        for q in range(entry_idx,xi+1):
+            stop_hit,target_hit=((l[q]<=stop,h[q]>=target) if side=="LONG" else (h[q]>=stop,l[q]<=target))
+            if stop_hit:
+                xi,exit_price,reason=q,stop,"STOP"
+                break
+            if target_hit:
+                xi,exit_price,reason=q,target,"TARGET"
+                break
+        gross=exit_price-entry if side=="LONG" else entry-exit_price
+        es,xs=spr[entry_idx],spr[xi]
+        if np.isfinite(es) and np.isfinite(xs):
+            cost=max(0.0,es)/2+max(0.0,xs)/2
+            source="CSV 5m entry/exit spread"
+        else:
+            cost=max(0.0,spread_usd)
+            source="Manual fallback"
+        slip=2*max(0.0,slippage_usd)
+        net_r=(gross-cost-slip)/risk
+        trades.append({"Entry time (UTC)":str(times.iloc[entry_idx]),"Side":side,
+            "Entry":entry,"Stop":stop,"Target":target,"Exit":exit_price,"Exit reason":reason,
+            "FVG top":fvg_top,"FVG bottom":fvg_bottom,"Entry spread":es,"Exit spread":xs,
+            "Spread source":source,"Round-trip cost":cost+slip,"Gross P/L per oz":gross,
+            "Net R":net_r,"Bars held (5m)":xi-entry_idx,
+            "30m EMA233":float(bars3["_ema30"].iloc[entry_idx]),
+            "Setup":"5m sweep → MSS → FVG retest","EMA filter":"30m EMA233"})
+        last_exit_time=times.iloc[xi]
+    result=pd.DataFrame(trades)
+    if result.empty:
+        return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
+            "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
+            "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
+    wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
+    equity=result["Net R"].cumsum()
+    drawdown=equity-equity.cummax().clip(lower=0)
+    gross_loss=abs(float(losses.sum()))
+    metrics={"trades":int(len(result)),"win_rate":float((result["Net R"]>0).mean()*100),
+        "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
+        "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
+        "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
+        "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
+    return result,metrics
+
 def calculate_ema(values, period):
     if len(values) < period:
         return []
@@ -880,11 +1059,13 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["3m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("3m:"):
-        st.caption("3m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); default TP is 1:3 and follows the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
+        st.caption("3m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick; default TP is 1:3. Direction filter: last CLOSED 30m EMA233.")
+    elif bt_strategy.startswith("5m:"):
+        st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick; default TP is 1:3. Direction filter: last CLOSED 30m EMA233. Use M5 candles or M1 data resampled to M5.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
-    backtest_file = st.file_uploader("Upload XAUUSD historical candles (CSV)", type=["csv"], key="backtest_csv")
+    backtest_file = st.file_uploader("Upload historical candles (CSV)", type=["csv"], key="backtest_csv")
     bt1, bt2, bt3, bt4 = st.columns(4)
     with bt1:
         bt_lookback = st.number_input("Sweep lookback", min_value=3, max_value=100, value=10, step=1)
@@ -897,14 +1078,16 @@ with tabs[9]:
     bt_start_utc = st.text_input("Backtest start (UTC)", value="", help="Leave blank (default) to test the FULL uploaded CSV. Enter a UTC timestamp only if you intentionally want a partial-period test.")
     if backtest_file is not None:
         st.info(f"CSV selected: {backtest_file.name} | Size: {backtest_file.size / (1024*1024):.1f} MB")
-        if st.button("Run 70/30 Train-Validation", type="primary", key="run_xau_backtest"):
+        if st.button("Run 70/30 Train-Validation", type="primary", key="run_strategy_backtest"):
             try:
                 import pandas as pd
                 with st.spinner("Splitting historical data and running train/validation tests..."):
                     backtest_file.seek(0)
-                    bt_frame = pd.read_csv(backtest_file, low_memory=False)
+                    bt_frame = pd.read_csv(backtest_file, sep=None, engine="python", low_memory=False)
                     bt_frame.columns = [str(col).strip().lower() for col in bt_frame.columns]
-                    time_col = next((x for x in ["timestamp", "time", "datetime", "date"] if x in bt_frame.columns), None)
+                    if "date" in bt_frame.columns and "time" in bt_frame.columns:
+                        bt_frame["_combined_datetime"] = bt_frame["date"].astype(str).str.strip() + " " + bt_frame["time"].astype(str).str.strip()
+                    time_col = next((x for x in ["timestamp", "_combined_datetime", "datetime", "time", "date"] if x in bt_frame.columns), None)
                     if time_col is None:
                         raise ValueError("70/30 split requires a timestamp/time column.")
                     if time_col == "timestamp" and pd.to_numeric(bt_frame[time_col], errors="coerce").notna().mean() > 0.95:
@@ -925,7 +1108,7 @@ with tabs[9]:
                     # Include seven days of pre-validation candles to warm up the 30m EMA233.
                     warmup_time = split_time - pd.Timedelta(days=7)
                     validation_context = bt_frame.loc[bt_frame["_split_time"] >= warmup_time].drop(columns=["_split_time"])
-                    backtest_fn = run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_sweep_bos_retest_backtest
+                    backtest_fn = (run_video_liquidity_rejection_backtest if bt_strategy.startswith("3m:") else run_m5_liquidity_rejection_backtest if bt_strategy.startswith("5m:") else run_sweep_bos_retest_backtest)
                     common = dict(lookback=int(bt_lookback), reward_risk=float(bt_rr),
                                   spread_usd=float(bt_spread), slippage_usd=float(bt_slippage))
                     train_trades, train_metrics = backtest_fn(train_frame, **common)
