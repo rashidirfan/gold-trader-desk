@@ -234,13 +234,9 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if not required.issubset(frame.columns):
         raise ValueError("CSV must contain open, high, low and close columns.")
     data=frame.copy()
-    for col in ["open","high","low","close","spread_close","spread"]:
+    for col in ["open","high","low","close","spread_close"]:
         if col in data.columns:
             data[col]=pd.to_numeric(data[col],errors="coerce")
-    # MT5 CSV spread is quoted in broker points. Convert only when the user
-    # supplies the verified SYMBOL_POINT value; never guess BTCUSD# digits.
-    if "spread_close" not in data.columns and "spread" in data.columns and float(mt5_point_size)>0:
-        data["spread_close"]=data["spread"].clip(lower=0)*float(mt5_point_size)
     data=data.dropna(subset=list(required))
     time_col=next((x for x in ["timestamp","time","datetime","date"] if x in data.columns),None)
     if time_col is None:
@@ -418,9 +414,13 @@ def run_m5_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     data=frame.copy()
     if "date" in data.columns and "time" in data.columns:
         data["_combined_datetime"]=data["date"].astype(str).str.strip()+" "+data["time"].astype(str).str.strip()
-    for col in ["open","high","low","close","spread_close"]:
+    for col in ["open","high","low","close","spread_close","spread"]:
         if col in data.columns:
             data[col]=pd.to_numeric(data[col],errors="coerce")
+    # MT5 CSV spread is quoted in broker points. Convert only when the user
+    # supplies the verified SYMBOL_POINT value; never guess BTCUSD# digits.
+    if "spread_close" not in data.columns and "spread" in data.columns and float(mt5_point_size)>0:
+        data["spread_close"]=data["spread"].clip(lower=0)*float(mt5_point_size)
     data=data.dropna(subset=list(required))
     time_col=next((x for x in ["timestamp","_combined_datetime","datetime","time","date"] if x in data.columns),None)
     if time_col is None:
