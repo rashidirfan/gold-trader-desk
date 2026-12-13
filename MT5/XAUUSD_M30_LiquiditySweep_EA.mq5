@@ -19,6 +19,19 @@ input int    InpEMAPeriod         = 233;    // H1 EMA period
 input ulong  InpMagic             = 13122027;
 input int    InpDeviationPoints   = 50;
 
+input int    InpMaxSpreadPoints      = 80;     // Maximum allowed spread in points
+input bool   InpUseSessionFilter     = true;   // Session hours use broker server time
+input int    InpSessionStartHour     = 7;      // Start hour (server time)
+input int    InpSessionEndHour       = 20;     // End hour (server time, exclusive)
+input double InpMaxDailyLossPct      = 2.00;   // Stop after this realized daily loss
+input int    InpMaxTradesPerDay      = 4;      // Maximum entries per server day
+input int    InpMaxConsecutiveLosses = 3;     // Pause after consecutive losing exits
+input double InpBreakEvenAtR         = 1.00;   // Move SL to entry at 1R
+input double InpTrailStartAtR        = 1.50;   // Start trailing at 1.5R
+input double InpTrailDistanceR       = 1.00;   // Trail distance in initial R
+input string InpNewsTimes            = "";     // Manual news times: YYYY.MM.DD HH:MI;...
+input int    InpNewsBlockMinutes     = 30;     // Block +/- minutes around each listed event
+
 int emaHandle = INVALID_HANDLE;
 datetime lastM30Bar = 0;
 datetime setupTime = 0;
@@ -56,7 +69,8 @@ double LotsForRisk(double entry, double sl)
    double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
    if(step <= 0) return 0.0;
    lots = MathFloor(lots / step) * step;
-   lots = MathMax(vmin, MathMin(vmax, lots));
+   if(lots < vmin) return 0.0; // Do not round up above configured risk.
+   lots = MathMin(vmax, lots);
    return NormalizeDouble(lots, 2);
 }
 
@@ -208,9 +222,13 @@ void DetectNewSetup()
 void ManageSetup()
 {
    if(!setupActive) return;
+   if(!RiskGuardsAllowNewOrder() && !HasOurPending()) return;
    if(HasOurPosition()) { setupActive=false; return; }
    if(HasOurPending())
    {
+      if(!IsSessionAllowed() || IsManualNewsBlocked()) { CancelOurPending(); return; }
+      int nEntries,nStreak; double nNet; GetTodayStats(nEntries,nNet,nStreak);
+      if((InpMaxDailyLossPct>0 && nNet<=-AccountInfoDouble(ACCOUNT_BALANCE)*InpMaxDailyLossPct/100.0) || (InpMaxTradesPerDay>0 && nEntries>=InpMaxTradesPerDay) || (InpMaxConsecutiveLosses>0 && nStreak>=InpMaxConsecutiveLosses)) { CancelOurPending(); return; }
       pendingAge++;
       // Cancel if price breaches sweep wick before the limit entry.
       double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
@@ -247,6 +265,110 @@ void ManageSetup()
       Print("Pending order rejected: ",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
    else
       pendingTicket=trade.ResultOrder();
+}
+
+
+datetime ServerDayStart()
+{
+   return StringToTime(TimeToString(TimeCurrent(),TIME_DATE));
+}
+void GetTodayStats(int &entries,double &realizedNet,int &lossStreak)
+{
+   entries=0; realizedNet=0.0; lossStreak=0;
+   if(!HistorySelect(ServerDayStart(),TimeCurrent())) return;
+   int total=HistoryDealsTotal();
+   for(int i=0;i<total;i++)
+   {
+      ulong deal=HistoryDealGetTicket(i);
+      if(deal==0 || HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol ||
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
+      ENUM_DEAL_ENTRY e=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(e==DEAL_ENTRY_IN) entries++;
+      if(e==DEAL_ENTRY_OUT || e==DEAL_ENTRY_OUT_BY || e==DEAL_ENTRY_INOUT)
+         realizedNet+=HistoryDealGetDouble(deal,DEAL_PROFIT)+HistoryDealGetDouble(deal,DEAL_SWAP)+HistoryDealGetDouble(deal,DEAL_COMMISSION);
+   }
+   for(int i=total-1;i>=0;i--)
+   {
+      ulong deal=HistoryDealGetTicket(i);
+      if(deal==0 || HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol ||
+         (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
+      ENUM_DEAL_ENTRY e=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(e!=DEAL_ENTRY_OUT && e!=DEAL_ENTRY_OUT_BY && e!=DEAL_ENTRY_INOUT) continue;
+      double net=HistoryDealGetDouble(deal,DEAL_PROFIT)+HistoryDealGetDouble(deal,DEAL_SWAP)+HistoryDealGetDouble(deal,DEAL_COMMISSION);
+      if(net<0) lossStreak++; else if(net>0) break;
+   }
+}
+bool IsSessionAllowed()
+{
+   if(!InpUseSessionFilter) return true;
+   MqlDateTime now; TimeToStruct(TimeCurrent(),now);
+   if(InpSessionStartHour==InpSessionEndHour) return true;
+   if(InpSessionStartHour<InpSessionEndHour) return now.hour>=InpSessionStartHour && now.hour<InpSessionEndHour;
+   return now.hour>=InpSessionStartHour || now.hour<InpSessionEndHour;
+}
+bool IsManualNewsBlocked()
+{
+   if(StringLen(InpNewsTimes)==0) return false;
+   string items[]; int n=StringSplit(InpNewsTimes,StringGetCharacter(";",0),items);
+   datetime now=TimeCurrent();
+   for(int i=0;i<n;i++)
+   {
+      string stamp=items[i]; StringTrimLeft(stamp); StringTrimRight(stamp);
+      if(StringLen(stamp)<16) continue;
+      datetime eventTime=StringToTime(stamp);
+      if(eventTime>0 && MathAbs((double)(now-eventTime))<=InpNewsBlockMinutes*60) return true;
+   }
+   return false;
+}
+bool RiskGuardsAllowNewOrder()
+{
+   int entries,streak; double net; GetTodayStats(entries,net,streak);
+   double maxLoss=AccountInfoDouble(ACCOUNT_BALANCE)*InpMaxDailyLossPct/100.0;
+   if(InpMaxDailyLossPct>0 && net<=-maxLoss) return false;
+   if(InpMaxTradesPerDay>0 && entries>=InpMaxTradesPerDay) return false;
+   if(InpMaxConsecutiveLosses>0 && streak>=InpMaxConsecutiveLosses) return false;
+   if(!IsSessionAllowed() || IsManualNewsBlocked()) return false;
+   double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK),bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   if(_Point<=0 || ask<=0 || bid<=0) return false;
+   if(InpMaxSpreadPoints>0 && (ask-bid)/_Point>InpMaxSpreadPoints) return false;
+   return true;
+}
+void ManageBreakEvenAndTrailing()
+{
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      long type=PositionGetInteger(POSITION_TYPE);
+      double open=PositionGetDouble(POSITION_PRICE_OPEN),sl=PositionGetDouble(POSITION_SL),tp=PositionGetDouble(POSITION_TP);
+      if(open<=0 || tp<=0 || InpRewardRisk<=0) continue;
+      double initialR=MathAbs(tp-open)/InpRewardRisk;
+      if(initialR<=0) continue;
+      double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID),ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+      bool isBuy=(type==POSITION_TYPE_BUY);
+      double current=isBuy?bid:ask;
+      double rNow=(isBuy?(current-open):(open-current))/initialR;
+      double desiredSL=sl;
+      if(rNow>=InpBreakEvenAtR)
+      {
+         if(isBuy && (sl==0 || sl<open)) desiredSL=open;
+         if(!isBuy && (sl==0 || sl>open)) desiredSL=open;
+      }
+      if(rNow>=InpTrailStartAtR && InpTrailDistanceR>0)
+      {
+         double trail=isBuy?(current-InpTrailDistanceR*initialR):(current+InpTrailDistanceR*initialR);
+         if(isBuy && trail>desiredSL) desiredSL=trail;
+         if(!isBuy && (desiredSL==0 || trail<desiredSL)) desiredSL=trail;
+      }
+      desiredSL=NormalizePrice(desiredSL);
+      if(desiredSL<=0 || desiredSL==sl) continue;
+      double minDist=(double)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
+      if(isBuy && desiredSL>=bid-minDist) continue;
+      if(!isBuy && desiredSL<=ask+minDist) continue;
+      trade.SetExpertMagicNumber(InpMagic);
+      trade.PositionModify(ticket,desiredSL,tp);
+   }
 }
 
 int OnInit()
@@ -292,6 +414,7 @@ void ManageOpenPositionTimeExit()
 void OnTick()
 {
    if(!MQLInfoInteger(MQL_TESTER)) return;
+   ManageBreakEvenAndTrailing();
    if(!IsNewM30Bar()) return;
    ManageOpenPositionTimeExit();
    DetectNewSetup();
