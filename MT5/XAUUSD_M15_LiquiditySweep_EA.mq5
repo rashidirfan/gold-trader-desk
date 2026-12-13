@@ -4,13 +4,13 @@
 //| M15 sweep -> MSS + FVG -> midpoint retest; closed H1 EMA233 bias.  |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.00"
+#property version   "1.01"
 #property description "Tester-only XAUUSD M15 liquidity sweep/MSS/FVG retest EA"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
 
-input double InpRiskPercent       = 0.50;   // Risk per trade (% balance)
+input double InpFixedLot          = 0.02;   // Fixed lot size per trade
 input double InpRewardRisk        = 3.00;   // Take profit in R
 input int    InpPivotLookback     = 50;     // Search recent confirmed swing pivots
 input int    InpMSSWindow         = 12;     // Bars allowed after sweep for MSS/FVG
@@ -56,22 +56,15 @@ double NormalizePrice(double p)
 
 double LotsForRisk(double entry, double sl)
 {
-   double riskMoney = AccountInfoDouble(ACCOUNT_BALANCE) * InpRiskPercent / 100.0;
-   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double distance = MathAbs(entry - sl);
-   if(distance <= 0 || tickSize <= 0 || tickValue <= 0) return 0.0;
-   double lossPerLot = (distance / tickSize) * tickValue;
-   if(lossPerLot <= 0) return 0.0;
-   double lots = riskMoney / lossPerLot;
+   // Fixed volume: no percentage-risk auto-sizing.
+   double lots = InpFixedLot;
    double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    double vmax = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
    double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(step <= 0) return 0.0;
-   lots = MathFloor(lots / step) * step;
-   if(lots < vmin) return 0.0; // Do not round up above configured risk.
-   lots = MathMin(vmax, lots);
-   return NormalizeDouble(lots, 2);
+   if(step <= 0 || lots < vmin || lots > vmax) return 0.0;
+   double normalized = MathFloor(lots / step + 1e-8) * step;
+   if(MathAbs(normalized-lots)>1e-8) return 0.0; // Do not silently alter requested volume.
+   return NormalizeDouble(normalized, 2);
 }
 
 bool HasOurPosition()
@@ -115,7 +108,6 @@ bool GetClosedH1EMA(double &ema)
 {
    double buf[];
    ArraySetAsSeries(buf, true);
-   // Shift 1 = last fully closed H1 candle, never use the forming candle.
    if(CopyBuffer(emaHandle, 0, 1, 1, buf) != 1) return false;
    ema = buf[0];
    return (ema != EMPTY_VALUE && ema > 0);
@@ -145,7 +137,6 @@ bool FindRecentPivots(int sweepShift, int &sh, double &swingHigh,
                       int &sl, double &swingLow)
 {
    sh = -1; sl = -1;
-   // Search from the nearest eligible confirmed pivot backwards.
    for(int k=sweepShift+3; k<=sweepShift+InpPivotLookback; ++k)
    {
       if(sh < 0 && IsSwingHigh(k)) { sh=k; swingHigh=iHigh(_Symbol,PERIOD_M15,k); }
@@ -158,9 +149,6 @@ bool FindRecentPivots(int sweepShift, int &sh, double &swingHigh,
 void DetectNewSetup()
 {
    if(HasOurPosition() || HasOurPending() || setupActive) return;
-
-   // At each new M15 bar, inspect recent sweep candles (shift 2..MSSWindow+1).
-   // In MT5 series indexing, smaller shifts are newer candles.
    for(int sweep=2; sweep<=InpMSSWindow+1; ++sweep)
    {
       int sh, sl;
@@ -173,8 +161,6 @@ void DetectNewSetup()
       bool shortSweep = (sweepHigh > swingHigh);
       if(!longSweep && !shortSweep) continue;
 
-      // Search bars after the sweep in chronological order: nearest after-sweep
-      // bar first (sweep-1), progressing toward the latest closed bar (shift 1).
       int oldestAllowed=MathMax(1,sweep-InpMSSWindow);
       for(int q=sweep-1; q>=oldestAllowed; --q)
       {
@@ -211,8 +197,6 @@ void DetectNewSetup()
             pendingAge=0;
             return;
          }
-
-         // A later candle taking the swept extreme invalidates the setup.
          if(longSweep && l < swingLow) longSweep=false;
          if(shortSweep && h > swingHigh) shortSweep=false;
          if(!longSweep && !shortSweep) break;
@@ -230,7 +214,6 @@ void ManageSetup()
       int nEntries,nStreak; double nNet; GetTodayStats(nEntries,nNet,nStreak);
       if((InpMaxDailyLossPct>0 && nNet<=-AccountInfoDouble(ACCOUNT_BALANCE)*InpMaxDailyLossPct/100.0) || (InpMaxTradesPerDay>0 && nEntries>=InpMaxTradesPerDay) || (InpMaxConsecutiveLosses>0 && nStreak>=InpMaxConsecutiveLosses)) { CancelOurPending(); return; }
       pendingAge++;
-      // Cancel if price breaches sweep wick before the limit entry.
       double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
       double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK);
       if((setupLong && bid <= setupSL) || (!setupLong && ask >= setupSL) ||
@@ -241,15 +224,14 @@ void ManageSetup()
 
    double ema;
    if(!GetClosedH1EMA(ema)) return;
-   double m30Close=iClose(_Symbol,PERIOD_M15,1);
-   // Keep waiting while the closed-M15 candle is on the wrong side of the last completed H1 EMA.
-   if(setupLong && m30Close <= ema) return;
-   if(!setupLong && m30Close >= ema) return;
+   double m15Close=iClose(_Symbol,PERIOD_M15,1);
+   if(setupLong && m15Close <= ema) return;
+   if(!setupLong && m15Close >= ema) return;
    int setupShift=iBarShift(_Symbol,PERIOD_M15,setupTime,false);
    if(setupShift < 0 || setupShift >= InpMaxHoldBars) { setupActive=false; return; }
 
    double lots=LotsForRisk(setupEntry,setupSL);
-   if(lots <= 0) { setupActive=false; return; }
+   if(lots <= 0) { Print("Requested fixed lot is invalid for this symbol's volume limits/step."); setupActive=false; return; }
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviationPoints);
    trade.SetTypeFillingBySymbol(_Symbol);
@@ -266,7 +248,6 @@ void ManageSetup()
    else
       pendingTicket=trade.ResultOrder();
 }
-
 
 datetime ServerDayStart()
 {
@@ -383,6 +364,16 @@ int OnInit()
       Print("Please run this EA on M15 timeframe.");
       return INIT_PARAMETERS_INCORRECT;
    }
+   if(InpFixedLot<=0 || InpRewardRisk<=0) return INIT_PARAMETERS_INCORRECT;
+   double vmin=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double vmax=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+   double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   if(step<=0 || InpFixedLot<vmin || InpFixedLot>vmax ||
+      MathAbs(MathFloor(InpFixedLot/step+1e-8)*step-InpFixedLot)>1e-8)
+   {
+      Print("Fixed lot 0.02 is not supported by this symbol's volume constraints.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
    emaHandle=iMA(_Symbol,PERIOD_H1,InpEMAPeriod,0,MODE_EMA,PRICE_CLOSE);
    if(emaHandle==INVALID_HANDLE) return INIT_FAILED;
    trade.SetExpertMagicNumber(InpMagic);
@@ -420,3 +411,4 @@ void OnTick()
    DetectNewSetup();
    ManageSetup();
 }
+//+------------------------------------------------------------------+
