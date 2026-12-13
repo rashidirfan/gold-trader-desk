@@ -254,7 +254,6 @@ int GetConfirmedMarketBias()
    if(biasEmaHandle==INVALID_HANDLE) return 0;
    double ema[1];
    MqlRates rates[1];
-   ArraySetAsSeries(rates,true);
    if(CopyBuffer(biasEmaHandle,0,1,1,ema)!=1) return 0;
    if(CopyRates(_Symbol,InpBiasTimeframe,1,1,rates)!=1) return 0;
    if(rates[0].close>ema[0]) return 1;
