@@ -621,7 +621,7 @@ def run_h1_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if "spread_close" in data.columns:
         agg["spread_close"]="last"
     bars1h=data.resample("1h",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
-    # Use only completed 30m candles; their EMA becomes available at candle close.
+    # Use only completed 4h candles; their EMA becomes available at candle close.
     bars1h0=data.resample("4h",label="left",closed="left").agg(agg).dropna(subset=list(required)).reset_index()
     bars1h0["_ema4h"]=bars1h0["close"].ewm(span=233,adjust=False,min_periods=233).mean()
     bars1h0["_available_at"]=bars1h0["_time"]+pd.Timedelta(hours=4)
@@ -696,12 +696,12 @@ def run_h1_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         ema_pass_seen=False
         retest_seen=False
         for q in range(confirm_idx+1,min(confirm_idx+max_hold,len(bars1h)-1)):
-            ema30=bars1h["_ema4h"].iloc[q]
-            if not np.isfinite(ema30):
+            ema4h=bars1h["_ema4h"].iloc[q]
+            if not np.isfinite(ema4h):
                 continue
-            if side=="LONG" and cl[q]<=ema30:
+            if side=="LONG" and cl[q]<=ema4h:
                 continue
-            if side=="SHORT" and cl[q]>=ema30:
+            if side=="SHORT" and cl[q]>=ema4h:
                 continue
             ema_pass_seen=True
             if l[q]<=fvg_top and h[q]>=fvg_bottom:
