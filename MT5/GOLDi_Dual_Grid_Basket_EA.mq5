@@ -1,11 +1,11 @@
 //+------------------------------------------------------------------+
 //| GOLDi_Dual_Grid_Basket_EA.mq5                                    |
 //| Fixed-distance dual-sided pending grid with basket close/reseed. |
-//| Strategy Tester only. Designed for XM symbol GOLD.i#.            |
+//| Strategy Tester only. Designed for XM symbol GOLD.i#; capped fixed-lot risk controls.            |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.10"
-#property description "Dual-sided Buy Stop/Sell Stop grid; increasing lots within cycle; basket target; auto reseed."
+#property version   "1.20"
+#property description "Dual-sided fixed-lot grid; capped exposure; basket and daily loss controls."
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -16,10 +16,11 @@ input int    InpGridLevelsPerSide    = 2;       // Fewer levels per side       /
 input int    InpGridSpacingPoints    = 300;     // Fixed distance between levels, in symbol points
 input double InpBasketProfitTarget   = 5.00;   // Close entire cycle at this net profit (account currency)
 input double InpMaxBasketLoss        = 5.00;   // Emergency close at this net loss; 0 disables
-input double InpMaxEquityDDPercent   = 1.0;    // Tester equity drawdown stop from cycle start; 0 disables
+input double InpMaxEquityDDPercent   = 0.5;    // Tester equity drawdown stop from cycle start; 0 disables
 input int    InpMaxSpreadPoints      = 100;     // Maximum spread to seed a new grid; 0 disables
 input double InpMaxTotalLots         = 0.04;    // Maximum planned lots across both grid sides
-input int    InpPauseAfterLossMinutes = 60;      // Pause after basket loss / equity stop
+input int    InpPauseAfterLossMinutes = 60;
+input double InpDailyLossLimit        = 10.00;    // Stop new cycles for the day after this net daily loss      // Pause after basket loss / equity stop
 input ulong  InpMagic                = 14122026;
 input int    InpDeviationPoints      = 50;
 input bool   InpUseM3Chart           = true;    // Require M3 chart in Strategy Tester
@@ -29,6 +30,7 @@ double cycleStartEquity = 0.0;
 bool closingCycle = false;
 datetime pauseUntil = 0;
 bool pauseAfterClose = false;
+bool dailyStopTriggered = false;
 
 string CycleStartKey()
 {
@@ -88,6 +90,33 @@ int CountOurPending()
       if(ticket>0 && IsOurOrderSelected()) count++;
    }
    return count;
+}
+
+double GetDailyNetProfit()
+{
+   datetime dayStart=StringToTime(TimeToString(TimeCurrent(),TIME_DATE));
+   double net=0.0;
+   if(HistorySelect(dayStart,TimeCurrent()))
+   {
+      int total=HistoryDealsTotal();
+      for(int i=0;i<total;i++)
+      {
+         ulong deal=HistoryDealGetTicket(i);
+         if(deal==0) continue;
+         if(HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol ||
+            (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
+         net+=HistoryDealGetDouble(deal,DEAL_PROFIT)
+             +HistoryDealGetDouble(deal,DEAL_SWAP)
+             +HistoryDealGetDouble(deal,DEAL_COMMISSION);
+      }
+   }
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || !IsOurPositionSelected()) continue;
+      net+=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
+   }
+   return net;
 }
 
 double GetCycleNetProfit()
@@ -249,6 +278,8 @@ void CheckBasket()
    bool hitTarget=(InpBasketProfitTarget>0 && basket>=InpBasketProfitTarget);
    bool hitLoss=(InpMaxBasketLoss>0 && basket<=-InpMaxBasketLoss);
    bool hitEquityDD=false;
+   double dailyNet=GetDailyNetProfit();
+   bool hitDailyLoss=(InpDailyLossLimit>0 && dailyNet<=-InpDailyLossLimit);
 
    if(InpMaxEquityDDPercent>0 && cycleStartEquity>0)
    {
@@ -256,8 +287,15 @@ void CheckBasket()
       hitEquityDD=(dd>=InpMaxEquityDDPercent);
    }
 
-   if(hitTarget || hitLoss || hitEquityDD)
+   if(hitTarget || hitLoss || hitEquityDD || hitDailyLoss)
    {
+      if(hitDailyLoss)
+      {
+         Print("Daily loss limit reached: ",DoubleToString(dailyNet,2),
+               ". Trading paused until next server day.");
+         dailyStopTriggered=true;
+         pauseAfterClose=true;
+      }
       if(hitTarget) Print("Basket profit target reached: ",DoubleToString(basket,2));
       if(hitLoss) Print("Maximum basket loss reached: ",DoubleToString(basket,2));
       if(hitEquityDD) Print("Maximum cycle equity drawdown reached.");
@@ -273,7 +311,13 @@ void ManageCycle()
       if(CountOurPositions()==0 && CountOurPending()==0)
       {
          closingCycle=false;
-         if(pauseAfterClose && InpPauseAfterLossMinutes>0)
+         if(dailyStopTriggered)
+         {
+            datetime dayStart=StringToTime(TimeToString(TimeCurrent(),TIME_DATE));
+            pauseUntil=dayStart+86400;
+            dailyStopTriggered=false;
+         }
+         else if(pauseAfterClose && InpPauseAfterLossMinutes>0)
             pauseUntil=TimeCurrent()+InpPauseAfterLossMinutes*60;
          pauseAfterClose=false;
          cycleStart=TimeCurrent();
@@ -315,7 +359,7 @@ int OnInit()
    if(InpGridLevelsPerSide<1 || InpGridSpacingPoints<1 ||
       InpBaseLot<=0 || InpLotMultiplier<1.0 ||
       InpBasketProfitTarget<=0 || InpMaxTotalLots<0.0 ||
-      InpPauseAfterLossMinutes<0)
+      InpPauseAfterLossMinutes<0 || InpDailyLossLimit<0)
       return INIT_PARAMETERS_INCORRECT;
 
    trade.SetExpertMagicNumber(InpMagic);
