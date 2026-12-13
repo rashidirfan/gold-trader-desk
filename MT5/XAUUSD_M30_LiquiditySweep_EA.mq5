@@ -1,7 +1,7 @@
 //+------------------------------------------------------------------+
 //| XAUUSD_M30_LiquiditySweep_EA.mq5                                  |
 //| Strategy Tester only. No live/demo trading outside tester.       |
-//| M30 sweep -> MSS + FVG -> midpoint retest; closed H4 EMA233 bias.  |
+//| M30 sweep -> MSS + FVG -> midpoint retest; closed H1 EMA233 bias.  |
 //+------------------------------------------------------------------+
 #property strict
 #property version   "1.00"
@@ -15,7 +15,7 @@ input double InpRewardRisk        = 3.00;   // Take profit in R
 input int    InpPivotLookback     = 50;     // Search recent confirmed swing pivots
 input int    InpMSSWindow         = 12;     // Bars allowed after sweep for MSS/FVG
 input int    InpMaxHoldBars       = 160;    // Cancel pending / time exit after M30 bars
-input int    InpEMAPeriod         = 233;    // H4 EMA period
+input int    InpEMAPeriod         = 233;    // H1 EMA period
 input ulong  InpMagic             = 13122027;
 input int    InpDeviationPoints   = 50;
 
@@ -97,11 +97,11 @@ void CancelOurPending()
    pendingAge = 0;
 }
 
-bool GetClosedH4EMA(double &ema)
+bool GetClosedH1EMA(double &ema)
 {
    double buf[];
    ArraySetAsSeries(buf, true);
-   // Shift 1 = last fully closed H4 candle, never use the forming candle.
+   // Shift 1 = last fully closed H1 candle, never use the forming candle.
    if(CopyBuffer(emaHandle, 0, 1, 1, buf) != 1) return false;
    ema = buf[0];
    return (ema != EMPTY_VALUE && ema > 0);
@@ -222,9 +222,9 @@ void ManageSetup()
    }
 
    double ema;
-   if(!GetClosedH4EMA(ema)) return;
+   if(!GetClosedH1EMA(ema)) return;
    double m30Close=iClose(_Symbol,PERIOD_M30,1);
-   // Keep waiting while the closed-M30 candle is on the wrong side of the last completed H4 EMA.
+   // Keep waiting while the closed-M30 candle is on the wrong side of the last completed H1 EMA.
    if(setupLong && m30Close <= ema) return;
    if(!setupLong && m30Close >= ema) return;
    int setupShift=iBarShift(_Symbol,PERIOD_M30,setupTime,false);
@@ -261,7 +261,7 @@ int OnInit()
       Print("Please run this EA on M30 timeframe.");
       return INIT_PARAMETERS_INCORRECT;
    }
-   emaHandle=iMA(_Symbol,PERIOD_H4,InpEMAPeriod,0,MODE_EMA,PRICE_CLOSE);
+   emaHandle=iMA(_Symbol,PERIOD_H1,InpEMAPeriod,0,MODE_EMA,PRICE_CLOSE);
    if(emaHandle==INVALID_HANDLE) return INIT_FAILED;
    trade.SetExpertMagicNumber(InpMagic);
    return INIT_SUCCEEDED;
