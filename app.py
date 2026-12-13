@@ -304,10 +304,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         # candle itself as a new MSS or as a post-sweep invalidation.
         for q in range(j+1,min(j+13,len(bars3)-max_hold-1)):
             if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
-                setup=("LONG",swept_low-4.0,float(h[q-2]),float(l[q]),q)
+                setup=("LONG",swept_low,float(h[q-2]),float(l[q]),q)
                 break
             if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
-                setup=("SHORT",swept_high+4.0,float(h[q]),float(l[q-2]),q)
+                setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
                 break
             # Only a later candle that takes the swept extreme invalidates the setup.
             if long_sweep and l[q] < swept_low:
