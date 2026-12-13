@@ -4,7 +4,7 @@
 //| Strategy Tester only. Designed for XM symbol GOLD.i#; capped fixed-lot risk controls.            |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "1.30"
+#property version   "1.40"
 #property description "Dual-sided fixed-lot grid; capped exposure; basket and daily loss controls."
 
 #include <Trade/Trade.mqh>
@@ -35,6 +35,8 @@ datetime pauseUntil = 0;
 bool pauseAfterClose = false;
 bool dailyStopTriggered = false;
 int biasEmaHandle = INVALID_HANDLE;
+int lastConfirmedBias = 0;
+bool gridRefreshInProgress = false;
 
 string CycleStartKey()
 {
@@ -261,40 +263,54 @@ int GetConfirmedMarketBias()
    return 0;
 }
 
-// In bullish bias, close losing SELL positions; in bearish bias, close losing BUY positions.
-// Profitable counter-bias positions are deliberately left open; both pending grids remain active.
-void CloseLosingCounterBiasPositions()
+// On a confirmed H1 EMA bias flip: close losing counter-bias positions,
+// remove ALL stale pending orders, then rebuild a fresh two-sided grid around current price.
+// Profitable open positions remain managed by basket-level exits.
+void RefreshGridOnBiasChange()
 {
-   if(!InpCloseLosingCounterBias) return;
    int bias=GetConfirmedMarketBias();
    if(bias==0) return;
+
+   if(lastConfirmedBias==0)
+   {
+      lastConfirmedBias=bias;
+      return;
+   }
+   if(bias==lastConfirmedBias) return;
+
+   Print("Confirmed market bias changed: ",lastConfirmedBias>0?"BULLISH":"BEARISH",
+         " -> ",bias>0?"BULLISH":"BEARISH",
+         ". Closing losing counter-bias positions and refreshing both pending grids.");
 
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviationPoints);
 
+   // Close only losing positions that now oppose the new confirmed bias.
    for(int i=PositionsTotal()-1;i>=0;i--)
    {
       ulong ticket=PositionGetTicket(i);
       if(ticket==0 || !IsOurPositionSelected()) continue;
-
       ENUM_POSITION_TYPE type=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      double net=PositionGetDouble(POSITION_PROFIT)
-                +PositionGetDouble(POSITION_SWAP);
-
+      double net=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
       bool againstBias=((bias>0 && type==POSITION_TYPE_SELL) ||
                         (bias<0 && type==POSITION_TYPE_BUY));
-      if(againstBias && net<0.0)
-      {
-         if(trade.PositionClose(ticket))
-            Print("Closed losing counter-bias position #",ticket,
-                  ". Bias=",bias>0?"BULLISH":"BEARISH",
-                  ", floating net=",DoubleToString(net,2));
-         else
-            Print("Counter-bias close failed #",ticket,": ",
-                  trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
-      }
+      if(againstBias && net<0.0 && !trade.PositionClose(ticket))
+         Print("Counter-bias close failed #",ticket,": ",trade.ResultRetcodeDescription());
    }
+
+   // Delete every pending order from the old grid before placing fresh levels.
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket>0 && IsOurOrderSelected() && !trade.OrderDelete(ticket))
+         Print("Old grid order delete failed #",ticket,": ",trade.ResultRetcodeDescription());
+   }
+
+   lastConfirmedBias=bias;
+   gridRefreshInProgress=true;
 }
+
+
 
 void CloseAndDeleteCycle()
 {
@@ -380,9 +396,23 @@ void ManageCycle()
       return;
    }
 
-   CloseLosingCounterBiasPositions();
+   RefreshGridOnBiasChange();
    CheckBasket();
    if(closingCycle) return;
+
+   // Wait until old pending orders are actually gone, then reseed both sides.
+   if(gridRefreshInProgress)
+   {
+      if(CountOurPending()==0)
+      {
+         if(PlaceGrid())
+         {
+            gridRefreshInProgress=false;
+            Print("Fresh two-sided grid regenerated after market-bias change.");
+         }
+      }
+      return;
+   }
 
    // After a loss stop, wait before starting another cycle.
    if(pauseUntil>TimeCurrent()) return;
