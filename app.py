@@ -227,7 +227,7 @@ def run_sweep_bos_retest_backtest(frame, lookback=10, structure_lookback=5,
 def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
                                            spread_usd=0.30, slippage_usd=0.10,
                                            max_hold=160, start_time_utc=None):
-    """5m sweep/MSS/FVG retest with a closed-candle 30m EMA233 directional filter."""
+    """5m sweep/MSS/FVG retest; SL beyond sweep wick, configurable R-multiple TP, closed 30m EMA233 filter."""
     import numpy as np
     import pandas as pd
     required={"open","high","low","close"}
@@ -304,10 +304,10 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         # candle itself as a new MSS or as a post-sweep invalidation.
         for q in range(j+1,min(j+13,len(bars3)-max_hold-1)):
             if long_sweep and cl[q] > h[sh] and cl[q] > o[q] and l[q] > h[q-2]:
-                setup=("LONG",swept_low,float(h[q-2]),float(l[q]),q)
+                setup=("LONG",float(l[j]),float(h[q-2]),float(l[q]),q)
                 break
             if short_sweep and cl[q] < l[sl] and cl[q] < o[q] and h[q] < l[q-2]:
-                setup=("SHORT",swept_high,float(h[q]),float(l[q-2]),q)
+                setup=("SHORT",float(h[j]),float(h[q]),float(l[q-2]),q)
                 break
             # Only a later candle that takes the swept extreme invalidates the setup.
             if long_sweep and l[q] < swept_low:
@@ -355,7 +355,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         risk=entry-stop if side=="LONG" else stop-entry
         if risk<=0:
             continue
-        target=entry+2.0*risk if side=="LONG" else entry-2.0*risk
+        target=entry+float(reward_risk)*risk if side=="LONG" else entry-float(reward_risk)*risk
         xi=min(entry_idx+max_hold,len(bars3)-1)
         exit_price,reason=float(cl[xi]),"TIME"
         for q in range(entry_idx,xi+1):
@@ -388,7 +388,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
     if result.empty:
         return result,{"trades":0,"win_rate":0.0,"profit_factor":0.0,"expectancy":0.0,
             "net_r":0.0,"max_drawdown_r":0.0,"candles_5m":int(len(bars3)),
-            "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
+            "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
     wins,losses=result.loc[result["Net R"]>0,"Net R"],result.loc[result["Net R"]<0,"Net R"]
     equity=result["Net R"].cumsum()
     drawdown=equity-equity.cummax().clip(lower=0)
@@ -397,7 +397,7 @@ def run_video_liquidity_rejection_backtest(frame, lookback=10, reward_risk=2.0,
         "profit_factor":float(wins.sum()/gross_loss) if gross_loss else float("inf"),
         "expectancy":float(result["Net R"].mean()),"net_r":float(result["Net R"].sum()),
         "max_drawdown_r":float(abs(drawdown.min())),"candles_5m":int(len(bars3)),
-        "bias_filter":"30m EMA233","target_risk_reward":"1:2","diagnostics":diagnostics}
+        "bias_filter":"30m EMA233","target_risk_reward":f"1:{reward_risk:g}","diagnostics":diagnostics}
     return result,metrics
 
 
@@ -880,7 +880,7 @@ with tabs[9]:
     st.write("Choose a strategy to backtest.")
     bt_strategy = st.selectbox("Backtest strategy", ["5m: Sweep + MSS + FVG Retest", "Existing: Sweep + BOS + Retest"], index=0)
     if bt_strategy.startswith("5m:"):
-        st.caption("5m sweep → MSS → FVG midpoint retest. BUY only above the last CLOSED 30m EMA233; SELL only below it. SL at swept swing; target 1:2.")
+        st.caption("5m sweep → MSS → FVG midpoint retest. SL at the actual sweep wick (no fixed-dollar buffer); TP uses the selected Target R multiple. BUY only above / SELL only below the last CLOSED 30m EMA233.")
     else:
         st.caption("Existing model: Liquidity sweep → BOS → retest → next-candle-open entry.")
     st.caption("Upload OHLC CSV data. Required columns: open, high, low, close. Optional: timestamp/time and spread_close. When spread_close is present, entry and exit spread are applied automatically.")
