@@ -145,63 +145,66 @@ void DetectNewSetup()
 {
    if(HasOurPosition() || HasOurPending() || setupActive) return;
 
-   int sweep = 1; // most recently completed H1 candle
-   int sh, sl;
-   double swingHigh=0, swingLow=0;
-   if(!FindRecentPivots(sweep, sh, swingHigh, sl, swingLow)) return;
-
-   double sweepHigh=iHigh(_Symbol,PERIOD_H1,sweep);
-   double sweepLow=iLow(_Symbol,PERIOD_H1,sweep);
-   bool longSweep = (sweepLow < swingLow);
-   bool shortSweep = (sweepHigh > swingHigh);
-   if(!longSweep && !shortSweep) return;
-
-   // Search only candles after the sweep, chronologically from oldest to newest.
-   int firstConfirm = sweep + 1;
-   int lastConfirm = MathMin(sweep + InpMSSWindow, 30);
-   for(int q=firstConfirm; q<=lastConfirm; ++q)
+   // At each new H1 bar, inspect recent sweep candles (shift 2..MSSWindow+1).
+   // In MT5 series indexing, smaller shifts are newer candles.
+   for(int sweep=2; sweep<=InpMSSWindow+1; ++sweep)
    {
-      double o=iOpen(_Symbol,PERIOD_H1,q);
-      double c=iClose(_Symbol,PERIOD_H1,q);
-      double h=iHigh(_Symbol,PERIOD_H1,q);
-      double l=iLow(_Symbol,PERIOD_H1,q);
-      double h2=iHigh(_Symbol,PERIOD_H1,q+2);
-      double l2=iLow(_Symbol,PERIOD_H1,q+2);
+      int sh, sl;
+      double swingHigh=0, swingLow=0;
+      if(!FindRecentPivots(sweep, sh, swingHigh, sl, swingLow)) continue;
 
-      if(longSweep && c > swingHigh && c > o && l > h2)
-      {
-         setupLong=true;
-         setupSL=NormalizePrice(sweepLow);
-         double fvgBottom=h2, fvgTop=l;
-         setupEntry=NormalizePrice((fvgBottom+fvgTop)/2.0);
-         if(setupEntry <= setupSL) return;
-         setupTP=NormalizePrice(setupEntry + InpRewardRisk*(setupEntry-setupSL));
-         setupTime=iTime(_Symbol,PERIOD_H1,q);
-         setupActive=true;
-         pendingAge=0;
-         return;
-      }
-      if(shortSweep && c < swingLow && c < o && h < l2)
-      {
-         setupLong=false;
-         setupSL=NormalizePrice(sweepHigh);
-         double fvgTop=l2, fvgBottom=h;
-         setupEntry=NormalizePrice((fvgBottom+fvgTop)/2.0);
-         if(setupEntry >= setupSL) return;
-         setupTP=NormalizePrice(setupEntry - InpRewardRisk*(setupSL-setupEntry));
-         setupTime=iTime(_Symbol,PERIOD_H1,q);
-         setupActive=true;
-         pendingAge=0;
-         return;
-      }
+      double sweepHigh=iHigh(_Symbol,PERIOD_H1,sweep);
+      double sweepLow=iLow(_Symbol,PERIOD_H1,sweep);
+      bool longSweep = (sweepLow < swingLow);
+      bool shortSweep = (sweepHigh > swingHigh);
+      if(!longSweep && !shortSweep) continue;
 
-      // Later candle invalidates the swept side before MSS confirmation.
-      if(longSweep && l < swingLow) longSweep=false;
-      if(shortSweep && h > swingHigh) shortSweep=false;
-      if(!longSweep && !shortSweep) return;
+      // Search bars after the sweep in chronological order: nearest after-sweep
+      // bar first (sweep-1), progressing toward the latest closed bar (shift 1).
+      int oldestAllowed=MathMax(1,sweep-InpMSSWindow);
+      for(int q=sweep-1; q>=oldestAllowed; --q)
+      {
+         double o=iOpen(_Symbol,PERIOD_H1,q);
+         double cl=iClose(_Symbol,PERIOD_H1,q);
+         double h=iHigh(_Symbol,PERIOD_H1,q);
+         double l=iLow(_Symbol,PERIOD_H1,q);
+         double h2=iHigh(_Symbol,PERIOD_H1,q+2);
+         double l2=iLow(_Symbol,PERIOD_H1,q+2);
+
+         if(longSweep && cl > swingHigh && cl > o && l > h2)
+         {
+            setupLong=true;
+            setupSL=NormalizePrice(sweepLow);
+            double fvgBottom=h2, fvgTop=l;
+            setupEntry=NormalizePrice((fvgBottom+fvgTop)/2.0);
+            if(setupEntry <= setupSL) return;
+            setupTP=NormalizePrice(setupEntry + InpRewardRisk*(setupEntry-setupSL));
+            setupTime=iTime(_Symbol,PERIOD_H1,q);
+            setupActive=true;
+            pendingAge=0;
+            return;
+         }
+         if(shortSweep && cl < swingLow && cl < o && h < l2)
+         {
+            setupLong=false;
+            setupSL=NormalizePrice(sweepHigh);
+            double fvgTop=l2, fvgBottom=h;
+            setupEntry=NormalizePrice((fvgBottom+fvgTop)/2.0);
+            if(setupEntry >= setupSL) return;
+            setupTP=NormalizePrice(setupEntry - InpRewardRisk*(setupSL-setupEntry));
+            setupTime=iTime(_Symbol,PERIOD_H1,q);
+            setupActive=true;
+            pendingAge=0;
+            return;
+         }
+
+         // A later candle taking the swept extreme invalidates the setup.
+         if(longSweep && l < swingLow) longSweep=false;
+         if(shortSweep && h > swingHigh) shortSweep=false;
+         if(!longSweep && !shortSweep) break;
+      }
    }
 }
-
 void ManageSetup()
 {
    if(!setupActive) return;
@@ -270,6 +273,6 @@ void OnTick()
 {
    if(!MQLInfoInteger(MQL_TESTER)) return;
    if(!IsNewH1Bar()) return;
-   ManageSetup();
    DetectNewSetup();
+   ManageSetup();
 }
