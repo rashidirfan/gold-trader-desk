@@ -5,6 +5,182 @@ import json
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from urllib.request import Request, urlopen
+
+# Exness read-only live tick stream. Credentials are read only from Streamlit Secrets.
+import base64
+import hashlib
+import threading
+import time
+from urllib.parse import urlsplit
+import requests
+import websocket
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+def _exness_private_key(value):
+    raw = str(value).strip()
+    if "BEGIN PRIVATE KEY" in raw:
+        key = serialization.load_pem_private_key(raw.encode("utf-8"), password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise ValueError("Exness signing key must be Ed25519.")
+        return key
+    if len(raw) == 128:
+        try:
+            return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(raw)[:32])
+        except ValueError as exc:
+            raise ValueError("EXN_PRIVATE_KEY must be 128 hexadecimal characters or an Ed25519 PEM key.") from exc
+    raise ValueError("EXN_PRIVATE_KEY must be the 128-character Exness hex private key or PKCS#8 PEM text.")
+
+def _b64url(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+
+class ExnessTickStream:
+    def __init__(self, api_key, private_key, account_id, discovery_base_url, instrument):
+        self.api_key = str(api_key).strip()
+        self.signing_key = _exness_private_key(private_key)
+        self.account_id = str(account_id).strip()
+        self.discovery_base_url = str(discovery_base_url).strip().rstrip("/")
+        self.instrument = str(instrument).strip()
+        self.latest = None
+        self.status = "Starting"
+        self.error = ""
+        self.lock = threading.Lock()
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True, name="exness-gold-ticks")
+        self.thread.start()
+
+    def _headers(self, method, path):
+        timestamp = int(time.time() * 1000)
+        empty_hash = _b64url(hashlib.sha256(b"").digest())
+        payload = {
+            "api_key": self.api_key,
+            "idempotency_key": "",
+            "timestamp": timestamp,
+            "sign_version": 1,
+            "method": method.upper(),
+            "path": path,
+            "body_hash": empty_hash
+        }
+        payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        signature = self.signing_key.sign(payload_bytes)
+        return {
+            "EXN-API-KEY": self.api_key,
+            "EXN-IDEMPOTENCY-KEY": "",
+            "EXN-TIMESTAMP": str(timestamp),
+            "EXN-SIGN-VERSION": "1",
+            "EXN-DATA": _b64url(payload_bytes),
+            "EXN-SIGN": _b64url(signature),
+            "User-Agent": "GoldTraderDesk/2.0"
+        }
+
+    def _discover_access_point(self):
+        path = f"/v1/trading/access-point?account_id={self.account_id}"
+        response = requests.get(
+            self.discovery_base_url + path,
+            headers=self._headers("GET", path),
+            timeout=12
+        )
+        if not response.ok:
+            raise RuntimeError(f"Exness access-point discovery failed ({response.status_code}): {response.text[:300]}")
+        access_point = response.json().get("access_point")
+        if not access_point:
+            raise RuntimeError("Exness did not return an account access_point.")
+        return access_point.rstrip("/")
+
+    @staticmethod
+    def _find_tick(value, wanted):
+        if isinstance(value, dict):
+            if all(k in value for k in ("instrument", "bid", "ask", "timestamp")):
+                if str(value.get("instrument", "")).upper() == wanted.upper():
+                    return value
+            for child in value.values():
+                found = ExnessTickStream._find_tick(child, wanted)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = ExnessTickStream._find_tick(child, wanted)
+                if found:
+                    return found
+        return None
+
+    def _run(self):
+        access_point = None
+        while self.running:
+            ws = None
+            try:
+                if not access_point:
+                    with self.lock:
+                        self.status = "Resolving Exness account gateway"
+                    access_point = self._discover_access_point()
+                parsed = urlsplit(access_point)
+                ws_url = f"wss://{parsed.netloc}/v1/server-events/accounts/{self.account_id}/ws/ticks"
+                with self.lock:
+                    self.status = "Connecting to Exness tick stream"
+                    self.error = ""
+                ws = websocket.create_connection(
+                    ws_url,
+                    header=[f"{k}: {v}" for k, v in self._headers("GET", f"/v1/server-events/accounts/{self.account_id}/ws/ticks").items()],
+                    timeout=4,
+                    enable_multithread=True,
+                    suppress_origin=True
+                )
+                ws.send(json.dumps({
+                    "id": "gold-trader-desk-xau-ticks",
+                    "subscribe": {
+                        "event": "ticks",
+                        "instruments": [self.instrument],
+                        "send-last-ticks-on-subscribe": True
+                    }
+                }, separators=(",", ":")))
+                with self.lock:
+                    self.status = "Connected; waiting for first tick"
+                while self.running:
+                    try:
+                        raw = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if not raw:
+                        raise RuntimeError("Exness WebSocket closed the connection.")
+                    message = json.loads(raw)
+                    tick = self._find_tick(message, self.instrument)
+                    if tick:
+                        normalized = {
+                            "instrument": str(tick["instrument"]),
+                            "bid": float(tick["bid"]),
+                            "ask": float(tick["ask"]),
+                            "timestamp": str(tick["timestamp"])
+                        }
+                        with self.lock:
+                            self.latest = normalized
+                            self.status = "LIVE"
+                            self.error = ""
+            except Exception as exc:
+                message = str(exc)
+                with self.lock:
+                    self.status = "Reconnecting"
+                    self.error = message[:400]
+                if "401" in message or "403" in message or "AUTH_" in message or "permission" in message.lower():
+                    access_point = None
+                    time.sleep(15)
+                else:
+                    time.sleep(3)
+            finally:
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.latest) if self.latest else None, self.status, self.error
+
+@st.cache_resource
+def get_exness_tick_stream(api_key, private_key, account_id, discovery_base_url, instrument):
+    return ExnessTickStream(api_key, private_key, account_id, discovery_base_url, instrument)
+
+
 @st.cache_data(ttl=1, max_entries=2)
 def get_gold_spot():
     url = "https://xaus.com/api/v1/spot?compact=1"
@@ -876,24 +1052,59 @@ st.caption("Professional XAUUSD Analysis Dashboard | Analysis Only")
 @st.fragment(run_every="1s")
 def live_market_panel():
     st.subheader("🌍 Live Market Reference")
-
     gold_col, btc_col = st.columns(2)
 
     with gold_col:
-        st.markdown("**🟡 Gold (XAU/USD)**")
-        try:
-            spot, updated, status, age = get_gold_spot()
-            st.metric("Gold Spot (USD/oz)", f"${spot:,.2f}")
-            st.write(f"Feed status: **{str(status).upper()}**")
-            st.write(f"Price age: {age} seconds" if age is not None else "Price age: Unknown")
-            st.caption(f"Source: XAUS | Updated: {updated}")
-            st.session_state.setdefault("gold_price_history", [])
-            st.session_state.gold_price_history.append(spot)
-            st.session_state.gold_price_history = st.session_state.gold_price_history[-60:]
-            if len(st.session_state.gold_price_history) > 1:
-                st.line_chart(st.session_state.gold_price_history, height=140)
-        except Exception as e:
-            st.error(f"Gold feed unavailable: {e}")
+        st.markdown("**🟡 Gold — Exness live Bid/Ask ticks**")
+        exness_cfg = st.secrets.get("exness", {})
+        required = ["api_key", "private_key", "account_id", "discovery_base_url"]
+        configured = all(str(exness_cfg.get(k, "")).strip() for k in required)
+        if configured:
+            instrument = str(exness_cfg.get("instrument", "XAUUSD")).strip()
+            try:
+                stream = get_exness_tick_stream(
+                    str(exness_cfg["api_key"]),
+                    str(exness_cfg["private_key"]),
+                    str(exness_cfg["account_id"]),
+                    str(exness_cfg["discovery_base_url"]),
+                    instrument
+                )
+                tick, feed_status, feed_error = stream.snapshot()
+                st.write(f"Instrument: **{instrument}**")
+                if tick:
+                    bid, ask = tick["bid"], tick["ask"]
+                    mid = (bid + ask) / 2
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Bid", f"${bid:,.2f}")
+                    c2.metric("Ask", f"${ask:,.2f}")
+                    c3.metric("Spread", f"${(ask-bid):.2f}")
+                    tick_time = datetime.fromisoformat(tick["timestamp"].replace("Z", "+00:00"))
+                    age = max(0.0, (datetime.now(timezone.utc) - tick_time).total_seconds())
+                    st.metric("Mid price", f"${mid:,.2f}")
+                    st.write(f"Tick time (UTC): **{tick['timestamp']}**")
+                    if age <= 5:
+                        st.success(f"EXNESS LIVE — tick age {age:.2f}s")
+                    else:
+                        st.warning(f"EXNESS STALE — last tick age {age:.1f}s")
+                    st.session_state.setdefault("exness_gold_history", [])
+                    st.session_state.exness_gold_history.append(mid)
+                    st.session_state.exness_gold_history = st.session_state.exness_gold_history[-90:]
+                    if len(st.session_state.exness_gold_history) > 1:
+                        st.line_chart(st.session_state.exness_gold_history, height=140)
+                else:
+                    st.info(f"Exness feed: {feed_status}. Waiting for first quote.")
+                if feed_error:
+                    st.error(f"Exness feed detail: {feed_error}")
+            except Exception as e:
+                st.error(f"Exness feed setup error: {e}")
+        else:
+            st.warning("Exness API credentials are not configured yet. Add the read-only API values in Streamlit → App settings → Secrets.")
+            try:
+                spot, updated, status, age = get_gold_spot()
+                st.metric("Public indicative spot (not Exness)", f"${spot:,.2f}")
+                st.caption(f"XAUS reference only | Updated: {updated} | Feed status: {str(status).upper()}")
+            except Exception as e:
+                st.error(f"Public fallback feed unavailable: {e}")
 
     with btc_col:
         st.markdown("**₿ Bitcoin (BTC/USDT)**")
@@ -910,7 +1121,7 @@ def live_market_panel():
         except Exception as e:
             st.error(f"BTC feed unavailable: {e}")
 
-    st.caption("Auto-refresh attempt: every 1 second. Rolling charts show recent sampled prices. BTC is a 24/7 market reference; it is not an Exness quote. Gold spot is indicative and may be stale or unavailable during market closure.")
+    st.caption("Gold live panel uses Exness read-only Bid/Ask ticks when configured. Updates are streamed by Exness and the dashboard refreshes every second. Candlestick history remains a separate indicative public feed. No order execution is enabled.")
 
 live_market_panel()
 
