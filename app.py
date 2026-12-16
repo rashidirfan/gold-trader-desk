@@ -5,7 +5,7 @@ import json
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from urllib.request import Request, urlopen
-@st.cache_data(ttl=5)
+@st.cache_data(ttl=1, max_entries=2)
 def get_gold_spot():
     url = "https://xaus.com/api/v1/spot?compact=1"
     request = Request(
@@ -33,7 +33,7 @@ def get_gold_spot():
     )
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=5, max_entries=12)
 def get_gold_ohlc(interval, chart_range):
     url = f"https://xaus.com/api/v1/chart?symbol=xau&range={chart_range}&interval={interval}"
     request = Request(url, headers={"User-Agent": "GoldTraderDesk/1.0"})
