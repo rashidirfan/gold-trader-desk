@@ -1,4 +1,6 @@
 streamlit
 plotly
 pandas
-
+requests
+cryptography
+websocket-client
